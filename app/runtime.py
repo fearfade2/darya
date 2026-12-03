@@ -157,6 +157,7 @@ class Runtime:
                             'Ожидание модели', 'Отправка в Telegram'))
         self.startup = self.spawn(self.start_telegram())
         self.scheduler = self.spawn(self.loop())
+        self.spawn(self.monitor_chat_connection())
         for row in self.store.rows("SELECT contact_id FROM pending_replies WHERE status='pending'"):
             self.start_reply_retry(row["contact_id"])
         for row in self.store.rows("SELECT * FROM jobs WHERE provider='brightdata' AND status='pending'"):
@@ -1465,6 +1466,14 @@ class Runtime:
             except Deferred:
                 break
             await self.reply(contact["id"], proactive=True)
+
+    async def monitor_chat_connection(self):
+        while True:
+            await asyncio.sleep(10)
+            try:
+                await self.model.maintain_chat_connection()
+            except Exception as error:
+                self.store.event("Автопроверка API переписок: " + type(error).__name__, "error")
 
     async def loop(self):
         while True:

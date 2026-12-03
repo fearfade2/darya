@@ -61,6 +61,46 @@ class ChatFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.url.host for r in self.calls], ['primary.example.com'])
         self.assertEqual(self.model.status()['active_id'], 'primary')
 
+    async def test_monitor_tries_catalog_models_before_sending_real_chat(self):
+        self.store.update_settings({'ai_fallbacks': []})
+        settings = self.store.settings()
+
+        def handler(request):
+            self.assertEqual(request.url.host, 'primary.example.com')
+            self.assertEqual(request.headers['authorization'], 'Bearer primary-secret')
+            if request.url.path.endswith('/models'):
+                return httpx.Response(200, json={'data': [{'id': name} for name in
+                    ['primary-model', 'a-broken', 'b-working']]})
+            payload = json.loads(request.content)
+            if payload['model'] != 'b-working':
+                return httpx.Response(404)
+            if 'DARYAOK' in payload['messages'][0]['content']:
+                self.assertIn('tools', payload)
+                return answer('DARYAOK')
+            return answer()
+
+        self.transport(handler)
+        await self.model.maintain_chat_connection()
+        self.assertEqual(self.model.status()['active_id'], 'discovered')
+        self.assertEqual(self.store.settings(), settings)
+        self.assertNotIn('private text', ''.join(r.content.decode() for r in self.calls))
+        self.assertEqual((await self.model.completion([{'role': 'user', 'content': 'private text'}]))['content'],
+                         'Рабочий ответ')
+        self.assertEqual(json.loads(self.calls[-1].content)['model'], 'b-working')
+
+    async def test_monitor_recovers_primary_without_an_incoming_message(self):
+        self.transport(lambda request: httpx.Response(503) if request.url.host == 'primary.example.com'
+                       else answer('DARYAOK'))
+        await self.model.maintain_chat_connection()
+        self.assertEqual(self.model.status()['active_id'], 'backup')
+        primary = self.model.configured_connections()[0]
+        self.model.provider_health[primary['signature']]['retry_at'] = time.time() - 1
+        self.transport(lambda request: answer('DARYAOK'))
+        await self.model.maintain_chat_connection()
+        self.assertEqual(self.model.status()['active_id'], 'primary')
+        self.assertEqual([r.url.host for r in self.calls],
+                         ['primary.example.com', 'backup.example.com', 'primary.example.com'])
+
     async def test_fallback_is_recorded_only_for_current_direct_request(self):
         self.store.direct_request(-100123, 1, 'Ожидание модели')
         self.store.direct_request(-100123, 2, 'В очереди')
@@ -388,7 +428,12 @@ class ChatFallbackTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ChatFallbackApiTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = core.ApiTests.asyncSetUp
+    async def asyncSetUp(self):
+        monitor = patch('app.runtime.Runtime.monitor_chat_connection', new_callable=AsyncMock)
+        monitor.start()
+        self.addCleanup(monitor.stop)
+        await core.ApiTests.asyncSetUp(self)
+
     asyncTearDown = core.ApiTests.asyncTearDown
     login = core.ApiTests.login
     mock_model_http = core.ApiTests.mock_model_http

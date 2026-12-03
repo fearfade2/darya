@@ -27,6 +27,8 @@ from .store import private_json
 MAX_CHAT_SECONDS = 45
 MAX_PROVIDER_SECONDS = 15
 MAX_CALL_REPLY_SECONDS = 12
+PROVIDER_CHECK_INTERVAL = 300
+MODEL_SEARCH_INTERVAL = 60
 
 
 class ModelConnectionError(ValueError):
@@ -220,6 +222,8 @@ class Model:
         self.no_temperature = set()
         self.provider_health = {}
         self.active_provider = None
+        self.discovered_provider = None
+        self.model_search = {}
 
     async def close(self):
         await self.http.aclose()
@@ -265,19 +269,44 @@ class Model:
                              model=row['model'], key=key))
         seen = set()
         for row in rows:
-            row['signature'] = hashlib.sha256(json.dumps([row['base_url'], row['model'],
-                hashlib.sha256(row['key'].encode()).hexdigest()]).encode()).hexdigest()
+            row['signature'] = self.provider_signature(row)
             row['duplicate'] = row['enabled'] and bool(row['key']) and row['signature'] in seen
             if row['enabled'] and row['key']:
                 seen.add(row['signature'])
         if len(self.provider_health) > 32:
-            self.provider_health = {row['signature']: self.provider_health[row['signature']]
-                                    for row in rows if row['signature'] in self.provider_health}
+            current = {row['signature'] for row in rows}
+            if self.discovered_provider:
+                current.add(self.discovered_provider['signature'])
+            self.provider_health = {key: value for key, value in self.provider_health.items() if key in current}
+        return rows
+
+    @staticmethod
+    def provider_signature(provider):
+        key_hash = hashlib.sha256(provider['key'].encode()).hexdigest()
+        return hashlib.sha256(json.dumps([provider['base_url'], provider['model'], key_hash]).encode()).hexdigest()
+
+    def discovered_connection(self, rows):
+        candidate = self.discovered_provider
+        if candidate:
+            signatures = {row['signature'] for row in rows if row['enabled'] and row['key']}
+            if candidate['source'] in signatures and candidate['signature'] not in signatures:
+                return candidate
+
+    def chat_connections(self, *, include_discovered=True):
+        rows = self.configured_connections()
+        if not self.store.settings()['ai_fallback_enabled']:
+            return rows[:1]
+        candidate = self.discovered_connection(rows) if include_discovered else None
+        if candidate:
+            rows.append(candidate)
         return rows
 
     def status(self):
         settings, now = self.store.settings(), time.time()
         rows = self.configured_connections()
+        candidate = self.discovered_connection(rows) if settings['ai_fallback_enabled'] else None
+        if candidate:
+            rows.append(candidate)
         connections = []
         for row in rows:
             health = self.provider_health.get(row['signature'], {})
@@ -310,7 +339,8 @@ class Model:
                     fallback_enabled=settings['ai_fallback_enabled'],
                     fallback_count=sum(row['configured'] and row['enabled'] and not source['duplicate']
                                        for row, source in zip(connections[1:], rows[1:])),
-                    configured_fallback_ids=[row['id'] for row in connections[1:] if row['configured']],
+                    configured_fallback_ids=[row['id'] for row in connections[1:]
+                                             if row['configured'] and row['id'] != 'discovered'],
                     active_id=active['id'] if active else None, active_name=active['name'] if active else '',
                     status=label, connections=connections)
 
@@ -322,7 +352,8 @@ class Model:
         if getattr(error, 'status_code', None) in {401, 402, 403, 404}:
             delay = max(delay, 900)
         self.provider_health[provider['signature']] = previous | dict(failures=failures,
-            retry_at=now + delay, checked_at=now, error=str(error)[:350])
+            retry_at=now + delay, checked_at=now, error=str(error)[:350],
+            status_code=getattr(error, 'status_code', None))
         self.store.event('API переписок «' + provider['name'] + '»: ' + model_error_label(error)
                          + '. Временно пропускается при выборе подключения', 'error')
 
@@ -335,12 +366,98 @@ class Model:
         self.provider_health[provider['signature']] = dict(failures=0, retry_at=0, checked_at=now,
                                                           success_at=now, error='')
 
-    async def discover(self, overrides=None):
-        settings, key = self.connection(overrides)
+    def provider_connection(self, provider):
+        return self.store.settings() | {
+            'ai_base_url': provider['base_url'], 'ai_model': provider['model'],
+            'trace_reserve': provider['id'] != 'primary',
+        }, provider['key']
+
+    async def check_provider(self, provider):
+        async with self.background_slots, self.request_slots:
+            message = await self._provider_completion(
+                [{'role': 'user', 'content': 'Ответь только словом DARYAOK, без вызова инструментов.'}],
+                connection=self.provider_connection(provider), max_tokens=1024, fail_fast=True,
+                deadline=time.monotonic() + MAX_PROVIDER_SECONDS)
+        content = message.get('content')
+        if message.get('tool_calls') or not isinstance(content, str) or 'daryaok' not in content.lower():
+            raise ModelUnavailable('Модель не прошла автоматическую проверку')
+
+    async def maintain_chat_connection(self):
+        providers = [row for row in self.chat_connections() if row['enabled'] and row['key'] and not row['duplicate']]
+        for provider in providers:
+            signature = provider['signature']
+            health = self.provider_health.get(signature, {})
+            now = time.time()
+            if health.get('retry_at', 0) > now:
+                continue
+            if now - health.get('success_at', 0) < PROVIDER_CHECK_INTERVAL:
+                if self.active_provider != signature:
+                    self.provider_succeeded(provider)
+                return
+            try:
+                await self.check_provider(provider)
+            except ValueError as error:
+                if self.provider_health.get(signature, {}) == health:
+                    self.provider_failed(provider, error)
+            else:
+                if any(row['signature'] == signature and row['enabled'] for row in self.chat_connections()):
+                    if self.active_provider is None and provider['id'] == 'primary':
+                        self.store.event('Автопроверка: основной API переписок отвечает')
+                    self.provider_succeeded(provider)
+                    return
+
+        if not self.store.settings()['ai_fallback_enabled']:
+            return
+        configured = [row for row in providers if row['id'] != 'discovered']
+        known_models = {(row['base_url'], row['model']) for row in configured}
+        sources = {}
+        for row in configured:
+            sources.setdefault((row['base_url'], hashlib.sha256(row['key'].encode()).hexdigest()), row)
+        self.model_search = {key: value for key, value in self.model_search.items() if key in sources}
+        for key, source in sources.items():
+            health = self.provider_health.get(source['signature'], {})
+            if health.get('status_code') in {401, 402} and health['retry_at'] > time.time():
+                continue
+            next_search, cursor = self.model_search.get(key, (0, 0))
+            if next_search > time.monotonic():
+                continue
+            self.model_search[key] = (time.monotonic() + MODEL_SEARCH_INTERVAL, cursor)
+            try:
+                models = await self.discover(connection=self.provider_connection(source), timeout=5)
+            except ValueError:
+                continue
+            models = [name for name in models if (source['base_url'], name) not in known_models
+                      and not re.search(r'embed|rerank|whisper|moderation|text.to.speech', name, re.I)]
+            for _ in range(min(2, len(models))):
+                name = models[cursor % len(models)]
+                cursor += 1
+                self.model_search[key] = (time.monotonic() + MODEL_SEARCH_INTERVAL, cursor)
+                candidate = {**source, 'id': 'discovered', 'model': name, 'source': source['signature'],
+                             'name': f'{source["name"]} · {name}'}
+                candidate['signature'] = self.provider_signature(candidate)
+                if self.provider_health.get(candidate['signature'], {}).get('retry_at', 0) > time.time():
+                    continue
+                try:
+                    await self.check_provider(candidate)
+                except ValueError as error:
+                    if getattr(error, 'status_code', None) in {401, 402, 429}:
+                        self.model_search[key] = (time.monotonic() + max(MODEL_SEARCH_INTERVAL, error.retry_after), cursor)
+                        break
+                    continue
+                if (self.store.settings()['ai_fallback_enabled']
+                        and any(row['signature'] == candidate['source'] and row['enabled']
+                                for row in self.chat_connections(include_discovered=False))):
+                    self.discovered_provider = candidate
+                    self.provider_succeeded(candidate)
+                    return
+
+    async def discover(self, overrides=None, *, connection=None, timeout=None):
+        settings, key = connection if connection is not None else self.connection(overrides)
         try:
-            response = await self.http.get(settings["ai_base_url"].rstrip("/") + "/models",
-                        headers={"Authorization": "Bearer " + key})
-        except httpx.HTTPError:
+            async with asyncio.timeout(timeout):
+                response = await self.http.get(settings["ai_base_url"].rstrip("/") + "/models",
+                            headers={"Authorization": "Bearer " + key})
+        except (httpx.HTTPError, TimeoutError):
             raise ValueError("Список моделей не получен: API не ответил") from None
         if response.status_code != 200:
             raise ValueError(f"Не удалось получить модели: API вернул {response.status_code}")
@@ -517,10 +634,17 @@ class Model:
         # An explicit panel or vision probe tests only the requested connection.
         if overrides is not None:
             return await self._provider_completion(messages, overrides=overrides, deadline=deadline, **arguments)
-        settings = self.store.settings()
-        providers = self.configured_connections()
-        if not settings['ai_fallback_enabled'] or not settings['ai_fallbacks']:
-            message = await self._provider_completion(messages, deadline=deadline, **arguments)
+        providers = self.chat_connections()
+        if len(providers) == 1:
+            try:
+                message = await self._provider_completion(messages, deadline=deadline, **arguments)
+            except ValueError as error:
+                primary = providers[0]
+                health = self.provider_health.get(primary['signature'], {})
+                if (primary['key'] and health.get('retry_at', 0) <= time.time()
+                        and (not background or getattr(error, 'status_code', None) is not None)):
+                    self.provider_failed(primary, error)
+                raise
             self.provider_succeeded(providers[0], activate=not background)
             return message
         providers = [row for row in providers if row['enabled'] and row['key'] and not row['duplicate']]
@@ -541,8 +665,7 @@ class Model:
             if provider['id'] != 'primary' and trace and trace[2] is asyncio.current_task():
                 self.store.execute("UPDATE direct_requests SET fallback=1 WHERE chat_id=? AND batch_id=? AND fallback=0", trace[:2])
             try:
-                message = await self._provider_completion(messages, connection=(settings | {
-                    'trace_reserve': provider['id'] != 'primary', 'ai_base_url': provider['base_url'], 'ai_model': provider['model']}, provider['key']),
+                message = await self._provider_completion(messages, connection=self.provider_connection(provider),
                     deadline=min(deadline, time.monotonic() + provider_seconds),
                     fail_fast=True, **arguments)
                 calls = message.get('tool_calls') or []
