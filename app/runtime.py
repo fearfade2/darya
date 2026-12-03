@@ -19,13 +19,13 @@ from telethon import errors
 from .ai import Model, ModelUnavailable
 from .brightdata import CloudUnavailable,CloudPending
 from .avito import filters_from_url, validate_filters
-from .dialogs import current_dialog
+from .dialogs import current_dialog, direct_model_request
 from .control import OwnerControl, OWNER_NAMES, owner_request, controller_request
-from .telegram import Telegram
+from .telegram import Telegram, DeliveryUnconfirmed
 from .voice_messages import reply_format, spoken_text, voice_note, VoiceRenderUnavailable
 from .gifts import Gifts
 from .hermes import Hermes
-from .behavior import REACTIONS, chunks, delay
+from .behavior import REACTIONS, chunks, delay, quick_reaction
 from .websites import Websites, hermes_request, validate_public_url
 from .privacy import has_location, redact_locations
 from .image_generation import ImageGenerator, parse_generation_request
@@ -91,6 +91,7 @@ class Runtime:
         self.startup = None
         self.busy = set()
         self.flood_until = 0
+        self.recent_reactions = {}
         self.write_forbidden_until = {}
         self.next_reconnect = 0
         self.next_catalog = 0
@@ -103,6 +104,7 @@ class Runtime:
         self.website_workers = {}
         from .calls import Calls
         self.calls = Calls(self)
+        self.telegram.voice_engine = self.calls.voice
         self.model.telegram_call_context = self.calls.context_for
         self.telegram.before_drop = self.calls.close
         self.control = OwnerControl(self)
@@ -120,6 +122,7 @@ class Runtime:
         from .notebook import Notebook
         self.notebook = Notebook(self)
         self.model.conversation_notebook = self.notebook
+        self.telegram.memory_command = self.notebook.private_command
         from .contact_blocks import ContactBlocks
         self.contact_blocks = ContactBlocks(self)
         from .telegram_account import TelegramAccount
@@ -149,6 +152,9 @@ class Runtime:
         return task
 
     async def start(self):
+        self.store.execute("UPDATE direct_requests SET stage=?,updated=? WHERE stage IN (?,?,?,?)",
+                           ('Обработка прервана перезапуском', time.time(), 'В очереди', 'Решается, нужен ли ответ',
+                            'Ожидание модели', 'Отправка в Telegram'))
         self.startup = self.spawn(self.start_telegram())
         self.scheduler = self.spawn(self.loop())
         for row in self.store.rows("SELECT contact_id FROM pending_replies WHERE status='pending'"):
@@ -445,7 +451,9 @@ class Runtime:
             raise ValueError('Собеседник заблокирован; сначала разблокируй его')
 
     def receive(self, contact_id, text, telegram_id, *, group_direct=False, **metadata):
-        if self.store.dialog_blocked(contact_id, metadata.get('sender_id')):
+        if self.store.dialog_blocked(contact_id):
+            if group_direct:
+                self.store.direct_request(contact_id, telegram_id, 'Чат заблокирован')
             return False
         from .authority import authorized
         owner = (authorized(self.store, contact_id) and metadata.get("sender_id") == contact_id
@@ -458,9 +466,6 @@ class Runtime:
                 (self.store.directory / metadata["image_path"]).unlink(missing_ok=True)
             return False
         if self.store.contact(contact_id)['kind'] == 'group':
-            if self.write_forbidden_until.get(contact_id, 0) > time.time() and not (
-                    authorized(self.store, metadata.get('sender_id'), contact_id) and not metadata.get('forwarded')):
-                return False
             scope = self.store.record_scope(self.store.rows('SELECT * FROM messages WHERE id=?',(message_id,))[0])
             key = (contact_id,metadata.get('sender_id'),self.store.group_topic(contact_id,telegram_id),scope[2])
             active = self.reply_states.get(contact_id)
@@ -471,6 +476,11 @@ class Runtime:
             if cancellable:
                 active['superseded'] = True
                 first = min(first,active['first_message_id'])
+            if group_direct:
+                self.store.direct_request(contact_id, telegram_id, 'В очереди')
+            if old and old['direct'] and first == old['first_message_id']:
+                self.store.execute("UPDATE direct_requests SET batch_id=?,stage=?,updated=? WHERE chat_id=? AND batch_id=?",
+                                   (telegram_id, 'В очереди', time.time(), contact_id, old['telegram_id']))
             self.group_pending[key] = dict(telegram_id=telegram_id,first_message_id=first,
                                           direct=bool(group_direct or old and old.get('direct') and first == old['first_message_id']))
             if key in self.group_incoming:
@@ -510,6 +520,9 @@ class Runtime:
                 if remaining <= 0:
                     break
                 await asyncio.sleep(remaining)
+            batch = self.group_pending.get(key)
+            if batch:
+                await self.telegram.wait_for_group_voice(key[:3], batch['telegram_id'])
             self.group_incoming.pop(key,None)
             batch = self.group_pending.get(key)
             if batch:
@@ -655,6 +668,39 @@ class Runtime:
                 except Exception:
                     pass
 
+    async def group_write_ready(self, contact_id):
+        until = self.write_forbidden_until.get(contact_id)
+        if until is None:
+            return True
+        if until > time.time():
+            return False
+        self.write_forbidden_until[contact_id] = time.time() + 30
+        try:
+            permissions = await self.telegram.group_write_permissions(contact_id)
+        except Exception as error:
+            self.store.event('Проверка прав отправки в группе: ' + type(error).__name__, 'error')
+            return False
+        if not permissions['can_send_text']:
+            return False
+        self.write_forbidden_until.pop(contact_id, None)
+        self.store.event('Telegram разрешил отправку в группу: ' + self.store.contact(contact_id)['name'])
+        return True
+
+    async def maybe_react(self, contact_id, source, state):
+        if (not source or source['role'] != 'user' or source['forwarded'] or state['superseded']
+                or state.get('reaction_attempted')):
+            return False
+        now = time.monotonic()
+        emoji = quick_reaction(source['text'])
+        if not emoji or self.recent_reactions.get(contact_id, 0) > now:
+            return False
+        try:
+            async with asyncio.timeout(5):
+                await self.action(contact_id, source['telegram_id'], 'react', {'emoji': emoji})
+            return True
+        except (ValueError, OSError, errors.RPCError):
+            return False
+
     async def reply(self, contact_id, text=None, telegram_id=None, proactive=False, request_start=None, prepared=False, retrying=False, group_key=None):
         if proactive and self.store.contact(contact_id)['kind'] == 'group':
             return await self.group_initiative.consider(contact_id, requested=True)
@@ -672,14 +718,25 @@ class Runtime:
                     return
                 request_start = batch["first_message_id"]
             contact = self.store.contact(contact_id)
+            traced = bool(group_batch and group_batch['direct'])
+            if retrying and contact['kind'] == 'group':
+                traced = bool(self.store.rows("SELECT 1 FROM direct_requests WHERE chat_id=? AND batch_id=? LIMIT 1", (contact_id, telegram_id)))
+            if traced:
+                self.store.execute("UPDATE direct_requests SET queue_ms=MAX(0,(?-received)*1000) WHERE chat_id=? AND batch_id=? AND queue_ms IS NULL",
+                                   (time.time(), contact_id, telegram_id))
+            def stage(label):
+                if traced:
+                    self.store.direct_stage(contact_id, telegram_id, label)
             request = controller_request(self.store, contact_id, telegram_id) if not proactive and text is None else None
-            source = self.store.rows('SELECT sender_id FROM messages WHERE contact_id=? AND telegram_id=?', (contact_id, telegram_id)) if telegram_id else []
-            if self.store.dialog_blocked(contact_id, source[0]['sender_id'] if source else None):
+            if self.store.dialog_blocked(contact_id):
+                stage('Чат заблокирован')
                 return
             owner = bool(request)
             if (not contact["enabled"] or not settings["enabled"]) and not owner:
+                stage('Ответы отключены')
                 return
-            if contact["kind"] == "group" and (not settings["group_enabled"] or (self.write_forbidden_until.get(contact_id, 0) > time.time() and not owner)):
+            if contact["kind"] == "group" and (not settings["group_enabled"] or not await self.group_write_ready(contact_id)):
+                stage('Ответы в группах отключены' if not settings['group_enabled'] else 'Нет подтверждённого права отправки')
                 return
             if proactive and (not settings["proactive_enabled"] or not contact["proactive"]):
                 return
@@ -698,27 +755,46 @@ class Runtime:
             scope = self.store.record_scope(latest[0]) if latest else self.store.dialog_scope(contact_id)
             state['dialog_scope'] = scope
             scope_token = current_dialog.set(scope)
+            trace_token = direct_model_request.set((contact_id, telegram_id, asyncio.current_task()) if traced else None)
             def before_dispatch():
                 if state["superseded"] or not self.store.scope_active(scope):
                     raise asyncio.CancelledError()
                 state["phase"] = "dispatch"
+                stage('Отправка в Telegram')
                 self.store.execute("UPDATE pending_replies SET status='dispatch' WHERE contact_id=? AND telegram_id=?",(contact_id,telegram_id))
             try:
                 if not self.store.scope_active(scope):
+                    stage('Диалог архивирован')
                     return
                 if group_key:
+                    stage('Решается, нужен ли ответ')
                     if not await self.group_conversation.should_join(contact_id,group_key[1],telegram_id,
                             first_message_id=state['first_message_id'],direct=group_batch['direct']):
+                        reacted = (self.store.settings()['group_auto_reply_enabled']
+                                   and await self.maybe_react(contact_id, latest[0] if latest else None, state))
+                        stage('Поставила реакцию' if reacted else 'По правилам участия ответ пропущен')
                         return
                     if state['superseded']:
                         raise asyncio.CancelledError()
                     self.telegram.schedule_reply_typing(contact_id,telegram_id,owner=owner)
+                if contact['kind'] == 'group' and telegram_id and not proactive:
+                    pending = self.store.rows('SELECT telegram_id,status FROM pending_replies WHERE contact_id=?',
+                                              (contact_id,))
+                    if pending and pending[0]['telegram_id'] == telegram_id and pending[0]['status'] in {'dispatch','uncertain'}:
+                        stage('Повтор остановлен · предыдущая доставка не подтверждена')
+                        return
+                    self.store.execute("INSERT INTO pending_replies(contact_id,telegram_id,first_message_id,due,status) "
+                        "VALUES (?,?,?,?,'running') ON CONFLICT(contact_id) DO UPDATE SET "
+                        "attempts=CASE WHEN pending_replies.telegram_id=excluded.telegram_id THEN pending_replies.attempts ELSE 0 END,"
+                        "telegram_id=excluded.telegram_id,first_message_id=excluded.first_message_id,due=excluded.due,status='running',error=''",
+                        (contact_id,telegram_id,state['first_message_id'],time.time()))
                 if telegram_id and not prepared:
                     if settings["online_during_reply"]:
                         held_presence = await self.telegram.begin_reply_presence(activate=settings["reply_online_immediate"])
                     if settings["natural_enabled"]:
                         await asyncio.sleep(delay(settings, "read_delay"))
                     if (not self.store.settings()["enabled"] or not self.store.contact(contact_id)["enabled"]) and not owner:
+                        stage('Ответы отключены')
                         return
                     try:
                         if held_presence:
@@ -830,6 +906,7 @@ class Runtime:
                 elif actions:
                     answer = await self.control.execute_plan(contact_id, telegram_id, actions, request_ids=action_request_ids, continuation=continuation)
                 else:
+                    stage('Ожидание модели')
                     answer = await self.model.run(contact_id, execute, proactive, **kwargs)
                 if answer:
                     pending = self.pending_batches.get(contact_id)
@@ -862,31 +939,55 @@ class Runtime:
                                             **({'reply_to':telegram_id,
                                                 'context_reply_to':telegram_id} if contact['kind'] == 'group' and not proactive else {}))
                         state["parts_sent"] += 1
-                if state.get('conversation_sticker'):
+                if state['parts_sent'] and not proactive and not actions and not control_answer:
+                    await self.maybe_react(contact_id, latest[0] if latest else None, state)
+                stage('Ответ отправлен' if state['parts_sent'] else 'Обработка завершена без текстового ответа')
+                if state.get('conversation_media'):
                     try:
-                        await self.telegram_media.send_conversation_sticker(contact_id, before_dispatch,
+                        await self.telegram_media.send_conversation_media(contact_id, before_dispatch,
                             source=latest[0] if latest else None)
                     except Exception as error:
-                        self.store.event('Дополнительный стикер не отправлен: '+type(error).__name__, 'error')
+                        self.store.event('Дополнительный стикер или GIF не отправлен: '+type(error).__name__, 'error')
                 self.store.execute("DELETE FROM pending_replies WHERE contact_id=? AND telegram_id=?",(contact_id,telegram_id))
             except ModelUnavailable as error:
                 if telegram_id and not proactive and not state["committed"] and not state["parts_sent"] and not state["superseded"]:
                     state["deferred"] = self.defer_reply(contact_id,telegram_id,state["first_message_id"],error)
                 else:
                     self.store.execute("UPDATE pending_replies SET status='uncertain',error=? WHERE contact_id=? AND telegram_id=?",(str(error)[:240],contact_id,telegram_id))
+                stage('Модель недоступна · назначен повтор' if state['deferred'] else 'Модель недоступна')
                 self.store.event(f"Диалог с {contact['name']}: {str(error)[:240]}", "error")
             except Exception as error:
-                if contact['kind'] == 'group' and isinstance(error, (errors.ChatWriteForbiddenError, errors.UserBannedInChannelError, errors.ChannelPrivateError)):
-                    self.write_forbidden_until[contact_id] = time.time() + 1800
-                message = str(error) if isinstance(error, ValueError) else type(error).__name__
+                write_rejected = contact['kind'] == 'group' and isinstance(error, (
+                    errors.ChatWriteForbiddenError, errors.UserBannedInChannelError, errors.ChannelPrivateError))
+                if isinstance(error, DeliveryUnconfirmed):
+                    stage('Telegram не подтвердил доставку')
+                elif write_rejected:
+                    stage('Telegram запретил отправку в группу')
+                elif isinstance(error, Deferred):
+                    stage('Отправка ограничена · ' + str(error))
+                else:
+                    stage('Ошибка обработки · ' + type(error).__name__)
+                if write_rejected:
+                    self.write_forbidden_until[contact_id] = time.time() + 30
+                message = str(error) if isinstance(error, (ValueError, DeliveryUnconfirmed)) else type(error).__name__
+                if write_rejected:
+                    message = 'Telegram запретил отправку в группу; проверьте права Дарьи. ' + message
                 self.store.event(f"Диалог с {contact['name']}: {message[:240]}", "error")
-                self.store.execute("UPDATE pending_replies SET status=CASE WHEN status='dispatch' THEN 'uncertain' ELSE 'failed' END,error=? WHERE contact_id=? AND telegram_id=?",(message[:240],contact_id,telegram_id))
+                if write_rejected and not state['parts_sent']:
+                    self.store.execute("UPDATE pending_replies SET status='failed',error=? WHERE contact_id=? AND telegram_id=?",
+                                       (message[:240],contact_id,telegram_id))
+                else:
+                    self.store.execute("UPDATE pending_replies SET status=CASE WHEN status='dispatch' THEN 'uncertain' ELSE 'failed' END,error=? WHERE contact_id=? AND telegram_id=?",(message[:240],contact_id,telegram_id))
                 if owner and isinstance(error, ValueError):
                     try:
                         await self.owner_reply(contact_id, telegram_id, "Не удалось выполнить: " + message[:300])
                     except Exception:
                         pass
+            except asyncio.CancelledError:
+                stage('Обработка прервана')
+                raise
             finally:
+                direct_model_request.reset(trace_token)
                 if telegram_id and not proactive:
                     await self.telegram.stop_reply_typing(contact_id,telegram_id)
                 if held_presence:
@@ -958,6 +1059,12 @@ class Runtime:
                 raise Deferred(f"Telegram просит подождать {error.seconds} секунд", self.flood_until) from None
             self.store.message(contact_id, "assistant", text, telegram_id, "proactive" if proactive else "chat",
                                reply_to_telegram_id=context_reply_to if context_reply_to is not None else reply_to)
+            if contact['kind'] == 'group':
+                source_id = context_reply_to if context_reply_to is not None else reply_to
+                self.store.group_message(contact_id, telegram_id, text,
+                    sender_id=self.telegram.account_id, sender_name=self.telegram.name,
+                    username=self.telegram.account_username, outgoing=True, reply_to=source_id,
+                    topic_id=self.store.group_topic(contact_id, source_id))
             self.contact_blocks.confirm_warning(contact_id, telegram_id, text)
             self.store.event(f"Сообщение отправлено: {contact['name']}")
             return telegram_id
@@ -1094,9 +1201,11 @@ class Runtime:
             raise ValueError("Параметры действия должны быть объектом")
         if name in OWNER_NAMES:
             return await self.control.action(contact_id, telegram_id, name, args, trusted=owner_command)
-        if name == 'block_current_user':
+        if name in {'block_current_user', 'unblock_current_user'}:
             if set(args) != {'reason'} or not isinstance(args['reason'], str):
                 raise ValueError('Укажи только причину; адресата определяет сервер')
+            if name == 'unblock_current_user':
+                return await self.contact_blocks.reconcile(contact_id, telegram_id, args['reason'])
             return await self.contact_blocks.block(contact_id, telegram_id, args['reason'])
         self.require_active_dialog(contact_id)
         if name == 'generate_image':
@@ -1153,14 +1262,42 @@ class Runtime:
             except ValueError:
                 return {'saved':False,'reason':'Приватность факта не подтверждена; он не сохранён'}
             self.require_active_dialog(contact_id)
+            if self.store.contact(contact_id)['kind'] == 'private':
+                generation = self.store.dialog_scope(contact_id, 0)[2]
+                blocked = self.store.rows("SELECT through_id FROM forgotten_facts WHERE contact_id=? AND generation=? AND fingerprint=?",
+                                          (contact_id, generation, self.store.fact_fingerprint(key, value)))
+                if blocked:
+                    fresh = self.store.rows("SELECT text FROM messages WHERE contact_id=? AND telegram_id=? AND role='user' AND forwarded=0 AND id>?",
+                                            (contact_id, telegram_id, blocked[0]['through_id']))
+                    if not fresh or not value.strip() or value.casefold() not in fresh[0]['text'].casefold():
+                        return {'saved':False,'reason':'Пользователь удалил этот факт'}
             self.store.remember(contact_id, key, value)
             return {"saved": True}
         if name == "search_history":
-            query = str(args["query"])[:200]
+            from .notebook import SECRET
+            query = str(args["query"]).strip()[:200]
             cities = self.store.location_cities(contact_id)
-            if has_location(query, cities):
+            if not query or has_location(query, cities):
                 return []
-            return [{key:row[key] for key in ['role','text','created']} | {'text':redact_locations(row['text'],cities)} for row in reversed(self.store.context_history(contact_id,500)) if query.casefold() in row['text'].casefold()][:20]
+            current = self.store.rows(
+                "SELECT id FROM messages WHERE contact_id=? AND telegram_id=? AND role='user'",
+                (contact_id, telegram_id))
+            before = current[0]['id'] - 1 if current else None
+            matches = []
+            for row in reversed(self.store.context_history(contact_id, 500, before=before)):
+                if (row['role'] != 'user' or row['forwarded'] or row['kind'] == 'preview'
+                        or (telegram_id is not None and row['telegram_id'] == telegram_id)
+                        or SECRET.search(row['text'])
+                        or re.match(r'^\s*(?:а\s+)?(?:где|когда)\s+я\s+(?:это\s+)?(?:говорил[аи]?|сказал[аи]?|писал[аи]?|написал[аи]?)\b',
+                                    row['text'], re.IGNORECASE)):
+                    continue
+                text = redact_locations(row['text'], cities)
+                match = re.search(re.escape(query), text, re.I)
+                if match:
+                    matches.append({'text': match[0], 'created': row['created']})
+                    if len(matches) == 3:
+                        break
+            return matches
         if name in {"read_website", "parse_website"}:
             settings = self.store.settings()
             if (actor_id or contact_id) != settings["owner_id"] and not self.store.contact(contact_id)["hermes_allowed"]:
@@ -1231,17 +1368,33 @@ class Runtime:
             changed = self.store.execute("UPDATE tasks SET status='cancelled' WHERE id=? AND contact_id=? AND context_sender_id=? AND context_generation=? AND status='pending'", (args["task_id"],*self.store.dialog_scope(contact_id))).rowcount
             return {"cancelled": bool(changed)}
         if name == "react":
-            if not self.store.settings()["enabled"] or not self.store.contact(contact_id)["enabled"]:
-                raise ValueError("Дарья на паузе")
-            if not self.store.settings()["reactions_enabled"]:
-                raise ValueError("Реакции выключены в панели")
-            if args["emoji"] not in REACTIONS:
-                raise ValueError("Неизвестная реакция")
-            if self.store.settings()["natural_enabled"]:
-                await asyncio.sleep(delay(self.store.settings(), "reaction_delay"))
-            if not self.store.settings()["enabled"] or not self.store.contact(contact_id)["enabled"]:
-                raise ValueError("Дарья на паузе")
+            def check_reaction():
+                self.require_active_dialog(contact_id)
+                settings = self.store.settings()
+                contact = self.store.contact(contact_id)
+                if not settings['enabled'] or not contact['enabled']:
+                    raise ValueError('Дарья на паузе')
+                if not settings['reactions_enabled'] or (contact['kind'] == 'group' and not settings['group_enabled']):
+                    raise ValueError('Реакции выключены в этом чате')
+                if state and state['superseded']:
+                    raise ValueError('Сообщение уже заменено новым')
+                return settings
+
+            state = self.reply_states.get(contact_id)
+            if args["emoji"] not in REACTIONS or not telegram_id:
+                raise ValueError('Нужны входящее сообщение и допустимая реакция')
+            if state and state.get('reaction_attempted'):
+                raise ValueError('Попытка поставить реакцию в этом ответе уже была')
+            settings = check_reaction()
+            if state:
+                state['reaction_attempted'] = True
+            if settings["natural_enabled"]:
+                await asyncio.sleep(delay(settings, "reaction_delay"))
+            check_reaction()
             await self.telegram.react(contact_id, telegram_id, args["emoji"])
+            now = time.monotonic()
+            self.recent_reactions = {peer: deadline for peer, deadline in self.recent_reactions.items() if deadline > now}
+            self.recent_reactions[contact_id] = now + 25
             return {"reacted": True}
         if name == "stop_proactive":
             self.store.execute("UPDATE contacts SET proactive=0 WHERE id=?", (contact_id,))
@@ -1253,7 +1406,7 @@ class Runtime:
         self.group_admin.join_requests.tick()
         self.group_admin.deleted_accounts.tick()
         settings = self.store.settings()
-        if not settings["enabled"] or not self.telegram.ready() or not self.model.key():
+        if not settings["enabled"] or not self.telegram.ready() or not self.model.status()['configured']:
             return
         now = time.time()
         for task in self.store.rows("SELECT * FROM tasks WHERE status='pending' AND due<=? ORDER BY due LIMIT 10", (now,)):
@@ -1295,6 +1448,7 @@ class Runtime:
         self.publications.tick()
         self.private_initiative.tick()
         self.telegram_autonomy.tick()
+        self.telegram_media.tick_inspection(now, settings)
         await self.gifts.tick(self.model)
         await self.notebook.tick(now)
         if not settings["proactive_enabled"]:

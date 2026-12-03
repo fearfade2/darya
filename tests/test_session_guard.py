@@ -56,7 +56,7 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(Path(self.tmp.name))
         self.client = Client()
         self.guard = SessionGuard(self.store)
-        self.policy = dict(version=1, account_id=1000000002,
+        self.policy = dict(version=1, account_id=8984172928,
             server_key_sha256=hashlib.sha256(b'test-server-key').hexdigest(),
             approved_at=time.time(), trusted=[dict(hash=str(value), current=current)
                 for value, current in [(0, True), (11, False), (22, False)]])
@@ -66,7 +66,7 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
         self.guard.path.write_text(json.dumps(self.policy))
 
     async def setup_guard(self):
-        self.guard.client, self.guard.account_id = self.client, 1000000002
+        self.guard.client, self.guard.account_id = self.client, 8984172928
         self.guard.load()
 
     async def asyncTearDown(self):
@@ -88,10 +88,10 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_restart_uses_original_baseline_and_never_trusts_new_login(self):
         original = self.guard.path.read_bytes()
         self.client.rows.append(authorization(33))
-        await self.guard.start(self.client, 1000000002)
+        await self.guard.start(self.client, 8984172928)
         await self.guard.stop()
         self.client.rows.append(authorization(44))
-        await self.guard.start(self.client, 1000000002)
+        await self.guard.start(self.client, 8984172928)
         self.guard.next_scan = 0
         await self.guard.scan()
         self.assertEqual(self.client.resets(), [33, 44])
@@ -124,7 +124,7 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
         await self.setup_guard()
         self.guard.path.unlink()
         with self.assertRaises(GuardPolicyError):
-            await self.guard.start(self.client, 1000000002)
+            await self.guard.start(self.client, 8984172928)
         self.assertFalse(self.guard.path.exists())
         self.assertFalse(self.guard.status()['running'])
         self.assertEqual(self.client.requests, [])
@@ -132,7 +132,7 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_policy_fails_before_contacting_telegram(self):
         self.guard.path.write_text('{broken')
         with self.assertRaises(GuardPolicyError):
-            await self.guard.start(self.client, 1000000002)
+            await self.guard.start(self.client, 8984172928)
         self.assertEqual(self.client.requests, [])
         self.assertTrue(self.guard.marker.exists())
 
@@ -142,7 +142,7 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
             self.policy['trusted'] = rows
             self.write_policy()
             with self.assertRaises(GuardPolicyError):
-                await self.guard.start(self.client, 1000000002)
+                await self.guard.start(self.client, 8984172928)
         self.assertEqual(self.client.requests, [])
 
     async def test_changed_account_or_server_key_fails_before_revoking(self):
@@ -150,14 +150,14 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
             await self.guard.start(self.client, 123)
         self.client.session.auth_key.key = b'different-secret-key'
         with self.assertRaises(GuardPolicyError):
-            await self.guard.start(self.client, 1000000002)
+            await self.guard.start(self.client, 8984172928)
         self.assertEqual(self.client.requests, [])
         audit = json.dumps(self.store.rows('SELECT text FROM events'))
         self.assertNotIn('different-secret-key', audit)
 
     async def test_changed_identity_during_worker_disconnects_safely(self):
         with patch('app.session_guard.MIN_SCAN_INTERVAL', 0), patch('app.session_guard.INTERVAL', .02):
-            await self.guard.start(self.client, 1000000002)
+            await self.guard.start(self.client, 8984172928)
             self.client.session.auth_key.key = b'changed'
             self.client.rows.append(authorization(33))
             self.guard.wake.set()
@@ -168,7 +168,7 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_new_authorization_update_triggers_scan_without_waiting_for_periodic_check(self):
         with patch('app.session_guard.MIN_SCAN_INTERVAL', 0):
-            await self.guard.start(self.client, 1000000002)
+            await self.guard.start(self.client, 8984172928)
             self.client.rows.append(authorization(33))
             await self.guard.on_authorization(types.UpdateNewAuthorization(33))
             await self.wait_for_reset(33)
@@ -183,13 +183,13 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_periodic_fallback_runs_even_when_chatbot_is_disabled(self):
         self.assertFalse(self.store.settings()['enabled'])
         with patch('app.session_guard.INTERVAL', .02), patch('app.session_guard.MIN_SCAN_INTERVAL', 0):
-            await self.guard.start(self.client, 1000000002)
+            await self.guard.start(self.client, 8984172928)
             self.client.rows.append(authorization(33))
             await self.wait_for_reset(33)
 
     async def test_flood_wait_from_scan_is_respected_even_for_raw_updates(self):
         self.client.get_error = errors.FloodWaitError(None, capture=30)
-        await self.guard.start(self.client, 1000000002)
+        await self.guard.start(self.client, 8984172928)
         count = len(self.client.requests)
         for _ in range(4):
             await self.guard.on_authorization(types.UpdateNewAuthorization(33))
@@ -202,7 +202,7 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_fresh_session_restriction_is_reported_and_worker_keeps_running(self):
         self.client.rows.append(authorization(33))
         self.client.reset_error = errors.FreshResetAuthorisationForbiddenError(None)
-        await self.guard.start(self.client, 1000000002)
+        await self.guard.start(self.client, 8984172928)
         self.assertEqual(self.guard.status()['state'], 'restricted')
         self.assertEqual(self.guard.status()['revoked_count'], 0)
         self.assertEqual(self.guard.status()['unknown_count'], 1)
@@ -229,7 +229,7 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_network_failure_does_not_kill_worker_or_log_error_payload(self):
         self.client.get_error = OSError('secret-location test-server-key')
-        await self.guard.start(self.client, 1000000002)
+        await self.guard.start(self.client, 8984172928)
         self.assertEqual(self.guard.status()['state'], 'retrying')
         self.assertTrue(self.guard.status()['running'])
         self.client.get_error = None
@@ -244,7 +244,7 @@ class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
         telegram = Telegram(self.store, None)
         telegram.client = self.client
         telegram.state = 'connected'
-        await telegram.session_guard.start(self.client, 1000000002)
+        await telegram.session_guard.start(self.client, 8984172928)
         task = telegram.session_guard.task
         await telegram.drop()
         self.assertTrue(task.cancelled())

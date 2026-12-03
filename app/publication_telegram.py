@@ -222,7 +222,7 @@ class TelegramPublications:
         config={'name':'Материалы: '+source.title[:70],'topic':topic_label or 'Полезные новые материалы по темам форума',
             'destination':str(peer),'sources':[{'kind':'telegram_chat','value':str(source_peer)}],
             'routes':routes,'topic_id':topic,'include_media':True,'include_attribution':False,'new_only':True,'mode':'auto','enabled':False,
-            'interval_minutes':5,'daily_limit':12,'max_chars':650,
+            'interval_minutes':5,'daily_limit':0,'max_chars':650,
             'instructions':'Короткий полезный пересказ, конкретная суть и условия. Без рекламных обещаний и лишней воды. Не публикуй ключи, токены и личные данные.'}
         config.update(self.policy(peer))
         config['enabled']=False
@@ -239,7 +239,8 @@ class TelegramPublications:
         self.store.execute('UPDATE publication_feeds SET enabled=1,config=? WHERE id=?',(json.dumps(config,ensure_ascii=False),saved['feed_id']))
         self.store.update_settings({'publishing_enabled':True})
         names=', '.join(r['name'] for r in routes) if routes else args.get('topic_name') or ('тема '+str(topic) if topic else 'обычный чат')
-        return {'text':'Мониторю новые сообщения «'+source.title+'». Короткие пересказы со ссылками, фото и файлами — в «'+entity.title+'», '+names+'. Проверка раз в '+str(config['interval_minutes'])+' минут, до '+str(config['daily_limit'])+' постов в день.', 'feed_id':saved['feed_id']}
+        quota='до '+str(config['daily_limit'])+' постов в день' if config['daily_limit'] else 'без лимита количества постов'
+        return {'text':'Мониторю новые сообщения «'+source.title+'». Короткие пересказы со ссылками, фото и файлами — в «'+entity.title+'», '+names+'. Проверка раз в '+str(config['interval_minutes'])+' минут, '+quota+'.', 'feed_id':saved['feed_id']}
 
     async def collect(self, feed, value, guard, *, archive_since=None, archive_query=None):
         entity=await self.resolve_source(value,guard)

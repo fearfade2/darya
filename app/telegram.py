@@ -11,11 +11,56 @@ from telethon import TelegramClient, events, errors, utils
 from telethon.network.connection import ConnectionTcpFull
 from telethon.tl import functions, types
 
+from .dialogs import measure_request
 from .behavior import addressed, delay
 from .vision import MAX_BYTES, save_visual
+from .telegram_media import audio_attachment
+from .voice import CallUnavailable, MAX_VOICE_BYTES, MAX_VOICE_SECONDS
 from .session_guard import SessionGuard, GuardPolicyError, SECURITY_PEER, security_message
 
 REPLY_PRESENCE_REFRESH_SECONDS = 2
+
+
+class DeliveryUnconfirmed(RuntimeError):
+    """A send was dispatched, but its response cannot identify the message."""
+
+
+def sent_message_id(request, result):
+    if isinstance(result, types.UpdateShortSentMessage):
+        if type(result.id) is int and result.id > 0:
+            return result.id
+    if isinstance(result, types.UpdateShort):
+        updates = [result.update]
+    elif isinstance(result, (types.Updates, types.UpdatesCombined)):
+        updates = result.updates
+    else:
+        updates = []
+    mapped = {update.id for update in updates if isinstance(update, types.UpdateMessageID)
+              and update.random_id == request.random_id}
+    if mapped:
+        if len(mapped) == 1 and all(type(value) is int and value > 0 for value in mapped):
+            return mapped.pop()
+        raise DeliveryUnconfirmed('Telegram вернул неоднозначное подтверждение отправки')
+    # Telegram can omit UpdateMessageID and return only MessageEmpty with the
+    # confirmed ID. Match this send's peer; never infer an ID from read receipts.
+    candidates = set()
+    for update in updates:
+        if not isinstance(update, (types.UpdateNewMessage, types.UpdateNewChannelMessage)):
+            continue
+        message = update.message
+        if (type(message.id) is not int or message.id <= 0
+                or getattr(message, 'peer_id', None) is None
+                or utils.get_peer_id(message.peer_id) != utils.get_peer_id(request.peer)):
+            continue
+        if isinstance(message, types.MessageEmpty):
+            candidates.add(message.id)
+        elif (isinstance(message, types.Message) and message.out and message.message == request.message
+              and getattr(getattr(message, 'reply_to', None), 'reply_to_msg_id', None)
+              == getattr(request.reply_to, 'reply_to_msg_id', None)):
+            candidates.add(message.id)
+    if len(candidates) == 1:
+        return candidates.pop()
+    raise DeliveryUnconfirmed('Telegram не подтвердил ID отправленного сообщения; повторная отправка остановлена')
 
 
 def connection_on(port):
@@ -32,6 +77,9 @@ class Telegram:
         self.before_drop = None
         self.group_admin = None
         self.group_conversation = None
+        self.voice_engine = None
+        self.voice_slots = asyncio.Semaphore(2)
+        self.group_voice_pending = {}
         self.client = None
         self.state = "disconnected"
         self.name = ""
@@ -401,6 +449,28 @@ class Telegram:
         return [dict(id=d.id, name=d.name, username=getattr(d.entity, "username", "") or "", kind="private" if d.is_user else "group")
                 for d in dialogs if (d.is_user and not d.entity.bot and d.entity.id not in {self.account_id, SECURITY_PEER}) or d.is_group]
 
+    @staticmethod
+    def voice_attribute(message):
+        attributes = getattr(getattr(message, 'document', None), 'attributes', None) or ()
+        return next((attr for attr in attributes if isinstance(attr, types.DocumentAttributeAudio) and attr.voice), None)
+
+    async def transcribe_voice(self, message, voice, language):
+        if (getattr(message.document, 'size', 0) or 0) > MAX_VOICE_BYTES or voice.duration > MAX_VOICE_SECONDS:
+            raise CallUnavailable('Поддерживаются записи до 5 минут и 12 МБ')
+        async with self.voice_slots:
+            async with asyncio.timeout(90):
+                raw = await self.client.download_media(message, file=bytes)
+                transcript = await self.voice_engine.transcribe_note(raw, language)
+        if not transcript:
+            raise CallUnavailable('Не удалось разобрать речь')
+        return transcript
+
+    async def wait_for_group_voice(self, key, after):
+        pending = self.group_voice_pending.get(key, {})
+        waiters = [task for message_id, task in pending.items() if message_id > after]
+        if waiters:
+            await asyncio.wait(waiters, timeout=90)
+
     async def on_message(self, event):
         if security_message(event):
             self.session_guard.wake.set()
@@ -412,6 +482,8 @@ class Telegram:
         received_at = time.monotonic()
         typing_scheduled = False
         handed_over = False
+        voice_key = None
+        direct = False
         if not (event.is_private or event.is_group):
             return
         try:
@@ -421,17 +493,27 @@ class Telegram:
                 return
             if not sender or sender.id == self.account_id:
                 return
+            voice = self.voice_attribute(event.message)
+            if voice and event.is_group and self.group_conversation and settings['group_enabled']:
+                from .group_conversation import topic_id
+                voice_key = (event.chat_id, sender.id, topic_id(event.message))
+                self.group_voice_pending.setdefault(voice_key, {})[event.id] = asyncio.current_task()
             if event.is_group and self.group_conversation:
                 await self.group_conversation.prepare(event,sender)
             if event.is_group and self.group_admin:
                 if await self.group_admin.dispatch(event, sender):
                     return
                 self.group_admin.warnings.schedule(event,sender)
-            if self.store.user_blocked(sender.id):
+            if event.is_private and self.store.dialog_blocked(sender.id):
                 return
             if getattr(sender, 'bot', False) or isinstance(sender, (types.Channel, types.Chat)):
                 return
-            if event.is_group and not settings['group_enabled']:
+            if event.is_group and (not settings['group_enabled'] or not settings['enabled']):
+                from .group_conversation import reply_message_id, topic_root_reply
+                parent = reply_message_id(event.message) if event.is_reply and not topic_root_reply(event.message) else None
+                chain = self.store.group_chain(event.chat_id, parent, 1) if parent else []
+                if event.mentioned or addressed(event.raw_text or "", settings["group_aliases"]) or (chain and chain[0]['outgoing']):
+                    self.store.direct_request(event.chat_id, event.id, 'Ответы в группах отключены' if not settings['group_enabled'] else 'Дарья на паузе')
                 return
             forwarded = bool(getattr(event.message, 'fwd_from', None) or getattr(event.message, 'via_bot_id', None)
                              or getattr(event.message, 'edit_date', None)
@@ -442,14 +524,27 @@ class Telegram:
             if not settings["enabled"] and not owner:
                 return
             sender_name = " ".join(x for x in (getattr(sender, "first_name", ""), getattr(sender, "last_name", "")) if x) or "Участник"
+            text = event.raw_text or ""
+            audio = audio_attachment(event.message)
+            if audio:
+                text = '\n'.join(part for part in (text, audio) if part)
+            document = event.message.document
+            attributes = getattr(document, 'attributes', []) or []
             contact_id = sender.id
             if event.is_group:
-                from .group_conversation import topic_root_reply, reply_message_id
+                from .group_conversation import topic_root_reply, reply_message_id, topic_id
                 reply = await event.get_reply_message() if event.is_reply and not topic_root_reply(event.message) else None
                 direct = ((settings["group_names_enabled"] and addressed(event.raw_text or "", settings["group_aliases"])) or
                         (settings["group_mentions_enabled"] and event.mentioned) or
                         (settings["group_replies_enabled"] and reply and reply.sender_id == self.account_id))
-                if not direct and (not settings['group_auto_reply_enabled'] or not self.group_conversation):
+                if not direct and (event.mentioned or addressed(event.raw_text or "", settings["group_aliases"]) or
+                                   (reply and reply.sender_id == self.account_id)):
+                    if not settings['group_auto_reply_enabled'] and not voice:
+                        self.store.direct_request(event.chat_id, event.id, 'Этот способ обращения отключён')
+                if voice and self.group_conversation:
+                    direct = direct or self.group_conversation.voice_follows_address(event, sender.id)
+                may_address_by_voice = voice and settings['group_names_enabled']
+                if not direct and not may_address_by_voice and (not settings['group_auto_reply_enabled'] or not self.group_conversation):
                     return
                 chat = await event.get_chat()
                 contact_id = event.chat_id
@@ -457,7 +552,15 @@ class Telegram:
             else:
                 self.store.upsert_contact(sender.id, sender_name, sender.username or "")
             if not self.store.contact(contact_id)["enabled"] and not owner:
+                if direct:
+                    self.store.direct_request(contact_id, event.id, 'Ответы в этом чате отключены')
                 return
+            if (event.is_private and sender.id == getattr(event, "chat_id", None) and not forwarded and not document and not event.message.photo
+                    and getattr(self, 'memory_command', None)):
+                answer = self.memory_command(contact_id, text)
+                if answer is not None:
+                    await self.send(contact_id, answer, reply_to=event.id, manual=owner, immediate=True)
+                    return
             if getattr(self,'media_assets',None):
                 self.media_assets.capture(event.message,contact_id)
             typing_scheduled = bool(not event.is_group and self.schedule_reply_typing(contact_id,event.id,owner=owner,received_at=received_at))
@@ -466,11 +569,32 @@ class Telegram:
                     held_presence = await self.begin_reply_presence()
                 except Exception:
                     pass
-            text = event.raw_text or ""
             image_path = ""
-            document = event.message.document
+            if event.is_group and reply and self.group_conversation:
+                if audio_attachment(reply) and topic_id(reply) == topic_id(event.message):
+                    self.group_conversation.remember(contact_id, reply)
+                elif direct and not voice:
+                    await self.group_conversation.restore_quoted_voice(contact_id, event.message, reply, settings['call_language'])
+            if voice:
+                scope = self.store.dialog_scope(contact_id, sender.id)
+                try:
+                    transcript = await self.transcribe_voice(event.message, voice, settings['call_language'])
+                    text = '\n'.join(part for part in (text, transcript) if part)
+                    if not self.store.scope_active(scope) or self.store.dialog_blocked(contact_id):
+                        return
+                    if event.is_group:
+                        if self.group_conversation:
+                            self.group_conversation.remember(contact_id, event.message, sender, transcript=text)
+                        direct = direct or (not forwarded and settings['group_names_enabled'] and addressed(text, settings['group_aliases']))
+                except Exception as error:
+                    reason = str(error) if isinstance(error, CallUnavailable) else 'Расшифровка временно недоступна'
+                    self.store.event('Входящее голосовое: ' + type(error).__name__, 'error')
+                    text += '\n[Голосовое сообщение: ' + reason + ']'
+                if not self.store.scope_active(scope):
+                    return
+                if event.is_group and not direct and (not settings['group_auto_reply_enabled'] or not self.group_conversation):
+                    return
             mime = getattr(document,'mime_type','') or 'image/jpeg'
-            attributes = getattr(document,'attributes',[]) or []
             is_sticker = bool(getattr(event.message,'sticker',None) or any(isinstance(attr,(types.DocumentAttributeSticker,types.DocumentAttributeCustomEmoji)) for attr in attributes))
             is_gif = bool(getattr(event.message,'gif',None) or mime=='image/gif' or any(isinstance(attr,types.DocumentAttributeAnimated) for attr in attributes))
             image_kind = 'sticker' if is_sticker else 'gif' if is_gif else 'photo'
@@ -492,12 +616,21 @@ class Telegram:
                 text += "\n[Просмотр фото выключен в панели. Содержимое изображения неизвестно.]"
             accepted = self.receive(contact_id, text or "[Вложение: содержимое не распознано]", event.id,
                          **({'group_direct':bool(direct)} if event.is_group else {}),
+                         **({'kind': 'voice'} if voice else {'kind': 'audio'} if audio else {}),
                          sender_id=sender.id, sender_name=sender_name, image_path=image_path,image_kind=image_kind,
                          reply_to_telegram_id=(reply_message_id(event.message) if event.is_group else getattr(event.message,'reply_to_msg_id',None)), forwarded=forwarded)
             handed_over = accepted is not False
         except Exception as error:
+            if direct:
+                self.store.direct_request(event.chat_id, event.id, 'Ошибка при получении · ' + type(error).__name__)
             self.store.event("Входящее сообщение: " + type(error).__name__, "error")
         finally:
+            if voice_key is not None:
+                pending = self.group_voice_pending.get(voice_key)
+                if pending and pending.get(event.id) is asyncio.current_task():
+                    del pending[event.id]
+                    if not pending:
+                        del self.group_voice_pending[voice_key]
             if typing_scheduled and not handed_over:
                 await self.stop_reply_typing(contact_id,event.id)
             if held_presence:
@@ -516,6 +649,41 @@ class Telegram:
     def require_unblocked(self, contact_id):
         if self.store.dialog_blocked(contact_id):
             raise ValueError('Собеседник заблокирован; отправка остановлена')
+
+    async def group_write_permissions(self, contact_id, *, entity=None):
+        if not self.ready():
+            raise ValueError('Telegram не подключён')
+        try:
+            entity = entity or await self.rpc(lambda: self.client.get_entity(contact_id))
+            permissions = await self.rpc(lambda: self.client.get_permissions(entity, self.account_id or 'me'))
+        except (errors.ChannelPrivateError, errors.UserNotParticipantError, errors.UserBannedInChannelError):
+            return {'can_send_text': False, 'administrator': False,
+                    'restrictions': ['no_group_access'], 'restricted_until': None}
+        participant = permissions.participant
+        administrator = bool(permissions.is_admin)
+        blocked, deadlines = [], []
+        if permissions.has_left or getattr(participant, 'left', False) or getattr(entity, 'left', False):
+            blocked.append('not_a_member')
+        if getattr(entity, 'broadcast', False):
+            if not (permissions.is_creator or administrator and permissions.post_messages):
+                blocked.append('post_messages')
+        elif not administrator:
+            for rights in (getattr(entity, 'default_banned_rights', None),
+                           getattr(participant, 'banned_rights', None)):
+                if not rights:
+                    continue
+                expires = getattr(rights, 'until_date', None)
+                deadline = expires.timestamp() if hasattr(expires, 'timestamp') else expires
+                if deadline and deadline <= time.time():
+                    continue
+                denied = [name for name in ('view_messages', 'send_messages', 'send_plain')
+                          if getattr(rights, name, False)]
+                blocked.extend(denied)
+                if denied:
+                    deadlines.append(deadline or None)
+        return {'can_send_text': not blocked, 'administrator': administrator,
+                'restrictions': sorted(set(blocked)),
+                'restricted_until': max(deadlines) if deadlines and all(deadlines) else None}
 
     async def send(self, contact_id, text, *, manual=False, immediate=False, before_dispatch=None, reply_to=None):
         if not self.ready():
@@ -539,6 +707,7 @@ class Telegram:
         async with (self.client.action(contact_id, "typing") if natural else nullcontext()):
             if seconds:
                 await asyncio.sleep(seconds)
+            peer = await self.client.get_input_entity(contact_id)
             from .authority import authorized
             if (not self.store.contact(contact_id)["enabled"] and not (manual and authorized(self.store, contact_id))) or (not manual and settings["enabled"] and not self.store.settings()["enabled"]):
                 raise ValueError("Отправка отключена во время печатания")
@@ -546,9 +715,25 @@ class Telegram:
             self.require_unblocked(contact_id)
             if before_dispatch:
                 before_dispatch()
-            sent = await self.client.send_message(contact_id, text, parse_mode=None, link_preview=False,
-                                                  **({'reply_to': reply_to} if reply_to is not None else {}))
-        return sent.id
+            request = functions.messages.SendMessageRequest(
+                peer=peer, message=text, entities=[], no_webpage=True,
+                reply_to=types.InputReplyToMessage(reply_to) if reply_to is not None else None)
+            with measure_request(self.store, "telegram_ms"):
+                result = await self.client(request)
+        message_id = sent_message_id(request, result)
+        updates = (result.updates if isinstance(result, (types.Updates, types.UpdatesCombined))
+                   else [result.update] if isinstance(result, types.UpdateShort) else [])
+        if any(isinstance(update, (types.UpdateNewMessage, types.UpdateNewChannelMessage))
+               and isinstance(update.message, types.MessageEmpty) and update.message.id == message_id
+               for update in updates):
+            try:
+                visible = await asyncio.wait_for(self.client.get_messages(peer, ids=message_id), 15)
+            except Exception:
+                raise DeliveryUnconfirmed('Telegram вернул пустое сообщение; не удалось проверить доставку') from None
+            if (not isinstance(visible, types.Message) or visible.id != message_id or not visible.out
+                    or utils.get_peer_id(visible.peer_id) != utils.get_peer_id(peer) or visible.message != text):
+                raise DeliveryUnconfirmed('Telegram вернул пустое сообщение; ответ отсутствует в чате')
+        return message_id
 
     def schedule_reply_typing(self, contact_id, telegram_id, *, owner=False, received_at=None):
         settings = self.store.settings()
@@ -823,9 +1008,10 @@ class Telegram:
             self.require_unblocked(contact_id)
             if before_dispatch:
                 before_dispatch()
-            sent = await self.client.send_file(contact_id, uploaded, voice_note=True,
-                attributes=[types.DocumentAttributeAudio(duration=duration, voice=True)],
-                reply_to=reply_to, parse_mode=None)
+            with measure_request(self.store, "telegram_ms"):
+                sent = await self.client.send_file(contact_id, uploaded, voice_note=True,
+                    attributes=[types.DocumentAttributeAudio(duration=duration, voice=True)],
+                    reply_to=reply_to, parse_mode=None)
         return sent.id
 
     async def send_media(self, contact_id, path, caption, before_dispatch=None, reply_to=None):

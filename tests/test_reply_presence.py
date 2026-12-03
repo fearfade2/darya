@@ -19,8 +19,8 @@ class ReplyPresenceTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(Path(self.tmp.name))
         self.store.upsert_contact(10,'Друг')
         self.store.upsert_contact(20,'Другой')
-        self.store.upsert_contact(1000000001,'Владелец')
-        self.store.update_settings({'owner_id':1000000001,'enabled':True,'online_during_reply':True,'natural_enabled':True,
+        self.store.upsert_contact(8755983295,'Владелец')
+        self.store.update_settings({'enabled':True,'online_during_reply':True,'natural_enabled':True,
             'read_delay_min':0.04,'read_delay_max':0.04,'reply_delay_min':0,'reply_delay_max':0,
             'burst_window':0,'min_interval':0,'reply_idle_seconds':0.04,'presence_enabled':False,
             'reply_online_immediate':False})
@@ -132,7 +132,7 @@ class ReplyPresenceTests(unittest.IsolatedAsyncioTestCase):
         from telethon import types
         from datetime import datetime,timezone
         tg = self.rt.telegram
-        tg.account_id = 1000000002
+        tg.account_id = 8984172928
         offline = SimpleNamespace(user_id=tg.account_id,status=types.UserStatusOffline(datetime.now(timezone.utc)))
         await tg.begin_reply_presence(activate=False)
         await tg.on_status(offline)
@@ -174,7 +174,7 @@ class ReplyPresenceTests(unittest.IsolatedAsyncioTestCase):
         from telethon import types
         from datetime import datetime,timezone
         tg = self.rt.telegram
-        tg.account_id = 1000000002
+        tg.account_id = 8984172928
         await tg.begin_reply_presence()
         await tg.end_reply_presence()
         await tg.presence_lock.acquire()
@@ -355,7 +355,7 @@ class ReplyPresenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.post(url,json={'telegram_id':11})).status_code,401)
             client.cookies.set('alisa_session',create_session(self.store))
             self.assertEqual((await client.post(url,json={'telegram_id':9})).status_code,400)
-            self.assertEqual((await client.post('/api/contacts/1000000001/retry-reply',json={'telegram_id':11})).status_code,400)
+            self.assertEqual((await client.post('/api/contacts/8755983295/retry-reply',json={'telegram_id':11})).status_code,400)
             response = await client.post(url,json={'telegram_id':11})
             self.assertEqual(response.status_code,200)
             await self.finish()

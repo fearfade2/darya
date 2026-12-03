@@ -2,7 +2,6 @@
    Browser checks use a live panel; model/login fixtures do not contact Telegram. */
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const fs=require('node:fs');
-const path=require('node:path');
 const assert=require('node:assert/strict');
 (async()=>{
   const base=process.argv[2]||'http://127.0.0.1:8791';
@@ -130,8 +129,7 @@ const assert=require('node:assert/strict');
   await page.waitForFunction(()=>!document.getElementById('media-list').textContent.includes('fixture.txt'));
   await page.locator('[data-page="character"]').click();
   await page.evaluate(async()=>{state=await(await fetch('/api/status')).json();applyStatus();document.getElementById('persona').scrollTop=0;document.getElementById('toast').hidden=true;});
-  const artifacts=path.resolve(__dirname,'../artifacts');
-  fs.mkdirSync(artifacts,{recursive:true});
+  fs.mkdirSync('/home/fade/алиса/artifacts',{recursive:true});
   await page.setViewportSize({width:390,height:844});
   await page.waitForTimeout(400);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
@@ -142,8 +140,8 @@ const assert=require('node:assert/strict');
   }
   await page.locator('#menu').click();await page.locator('[data-page="behavior"]').click();
   await page.waitForTimeout(350);
-  await page.screenshot({path:path.join(artifacts,'behavior-mobile.png'),fullPage:true});
-  if(process.argv.includes('--capture-mobile'))await page.screenshot({path:path.join(artifacts,'mobile.png'),fullPage:true});
+  await page.screenshot({path:'/home/fade/алиса/artifacts/behavior-mobile.png',fullPage:true});
+  if(process.argv.includes('--capture-mobile'))await page.screenshot({path:'/home/fade/алиса/artifacts/mobile.png',fullPage:true});
   await page.locator('#menu').click();await page.locator('[data-page="memory"]').click();
   await page.locator('#page-memory').waitFor({state:'visible'});
   assert.equal(await page.locator('#sidebar').evaluate(el=>el.classList.contains('open')),false);

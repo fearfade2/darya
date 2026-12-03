@@ -12,11 +12,13 @@ from typing import Literal
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from weakref import WeakValueDictionary
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from telethon import errors, functions, types, utils
 
 from .groups import Groups, group_entity, target, parse_navigation_command, membership_text, NAVIGATION_ACTIONS
+from .behavior import addressed
 from .group_conversation import public_context, topic_id as message_topic, topic_root_reply, attention_ping
 from .telegram_account import parse_account_command, account_result_text
 from .authority import authorized, authority_text, parse_delegation, DELEGATION_ACTIONS
@@ -42,7 +44,7 @@ OPERATIONS = {
     'topic_publications': (None, {'enabled','topic_id'}),
     'owner_command': (None, {'tool','args'}),
     'status': ('', set()), 'antispam': ('ban_users', {'enabled'}),
-    'member_info': (None, {'user','text'}),
+    'member_info': (None, {'user','text','include_music'}),
     'watch_user': ('ban_users', {'user','enabled'}),
     'members': ('', set()), 'admins': ('', set()), 'banned': ('ban_users', set()),
     'pending_requests': ('invite_users', set()), 'topics': ('manage_topics', set()),
@@ -88,6 +90,7 @@ MEMBER_PERMISSIONS = frozenset(inspect.signature(types.ChatBannedRights).paramet
 class AdminOperation(BaseModel):
     model_config = ConfigDict(extra='forbid')
     action: str
+    include_music: StrictBool | None = None
     user: str | None = Field(default=None, max_length=40)
     scope: Literal['here', 'global'] | None = None
     target: str | None = Field(default=None, min_length=1, max_length=500)
@@ -257,6 +260,23 @@ class CommandPlan(list):
         self.unsupported=unsupported
 
 
+def numbered_options(text):
+    markers = list(re.finditer(r'(?<!\S)(?:\(([1-9][0-9]?)\)|([1-9][0-9]?)[.)])\s+', text))
+    return {match[1] or match[2]: text[match.end():end].strip(' \n;')
+            for match, end in zip(markers, [m.start() for m in markers[1:]] + [len(text)])}
+
+
+def topic_noise(text, aliases):
+    plain = text.strip().casefold().strip(' ,.!?')
+    if addressed(plain, ','.join(aliases)) and attention_ping(plain, aliases):
+        return True
+    if re.fullmatch(r'(?:[вп]?х[ах]+|ах[ах]+|л[о]+л|ой\s+бля|(?:ч[её]\s+)?блять|'
+                    r'(?:иди|ди)\s+нахуй)', plain):
+        return True
+    return bool(re.fullmatch(r'(?:(?:даша|дарья)[,\s]+)?(?:подключись к|зайди в|выйди из) '
+                             r'(?:голосов(?:ому|ого|ой) чат(?:у|а)?|видеочат[ау]?|гс|гч)', plain))
+
+
 class ClarificationNeeded(ValueError):
     pass
 
@@ -352,6 +372,85 @@ class GroupAdmin:
                     return dict(command=original['text'],message_id=original['telegram_id'],reply_id=original['reply_to'])
         return None
 
+    async def clean_topic_noise(self, chat, topic, original, guard):
+        chat_id = utils.get_peer_id(chat)
+        settings = self.store.settings()
+        from .behavior import alias_names
+        aliases = alias_names(settings['group_aliases'])
+        start = datetime.fromtimestamp(original['created'], ZoneInfo(settings['timezone'])).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        start, end = start.timestamp(), (start + timedelta(days=1)).timestamp()
+        generation = self.store.dialog_scope(chat_id, 0)[2]
+        rows = self.store.rows('SELECT telegram_id,text FROM group_messages WHERE chat_id=? AND generation=? '
+                               'AND topic_id=? AND created>=? AND created<? AND telegram_id<? AND forwarded=0',
+                               (chat_id, generation, topic, start, end, original['telegram_id']))
+        ids = sorted(row['telegram_id'] for row in rows if topic_noise(row['text'], aliases))
+        removed = 0
+        client = self.telegram.client
+        for i in range(0, len(ids), 100):
+            batch = ids[i:i + 100]
+            messages = await client.get_messages(chat, ids=batch)
+            verified = [m.id for m in messages if isinstance(m, types.Message) and m.id in batch
+                        and utils.get_peer_id(m.peer_id) == chat_id and message_topic(m) == topic
+                        and m.date and start <= m.date.timestamp() < end
+                        and not (m.pinned or m.media or m.fwd_from)
+                        and topic_noise(m.message or '', aliases)]
+            if not verified:
+                continue
+            await self.require_right(chat, 'delete_messages')
+            guard()
+            if self.store.dialog_scope(chat_id, 0)[2] != generation:
+                raise ValueError('Контекст темы изменился. Запусти очистку заново.')
+            result = await client.delete_messages(chat, verified, revoke=True)
+            if not result or not all(isinstance(item, types.messages.AffectedMessages) for item in result):
+                raise ValueError('Telegram не подтвердил удаление сообщений')
+            removed += len(verified)
+        return {'text': f'Удалила служебный шум в этой теме. Сообщений: {removed}.'
+                        if removed else 'Сообщений для очистки в этой теме не нашла.', 'deleted': removed}
+
+    async def delete_topic_day(self, chat, topic, command, timezone_name, guard):
+        local_time = command.date.astimezone(ZoneInfo(timezone_name))
+        midnight = local_time.replace(hour=0, minute=0, second=0, microsecond=0)
+        tomorrow = midnight + timedelta(days=1)
+        chat_id = utils.get_peer_id(chat)
+        is_forum = bool(getattr(chat, 'forum', False) or topic)
+        default_topic = 1 if is_forum else 0
+        scope_topic = topic or default_topic
+        thread = {'reply_to': scope_topic} if scope_topic > 1 else {}
+        await self.require_right(chat, 'delete_messages')
+        guard()
+        client = self.telegram.client
+        ids = []
+        async for message in client.iter_messages(chat, max_id=command.id, **thread):
+            if not getattr(message, 'date', None):
+                continue
+            if message.date < midnight:
+                break
+            if (isinstance(message, types.Message) and midnight <= message.date < tomorrow
+                    and 0 < message.id < command.id and utils.get_peer_id(message.peer_id) == chat_id
+                    and (not is_forum or message.id != scope_topic)
+                    and (message_topic(message) or default_topic) == scope_topic):
+                ids.append(message.id)
+        ids = list(dict.fromkeys(ids))
+        removed = 0
+        for start in range(0, len(ids), 100):
+            batch = ids[start:start + 100]
+            try:
+                await self.require_right(chat, 'delete_messages')
+                guard()
+                affected = await client.delete_messages(chat, batch, revoke=True)
+                if not affected or not all(isinstance(item, types.messages.AffectedMessages) for item in affected):
+                    raise ValueError('Telegram не подтвердил удаление сообщений')
+            except Exception as error:
+                if not removed:
+                    raise
+                return {'text': f'Подтверждено удаление {removed} сообщений. ' + self.error_message(error),
+                        'deleted': removed}
+            removed += len(batch)
+        return {'text': (f'Удалила сообщения за {local_time:%d.%m.%Y}. Всего: {removed}.' if removed else
+                         f'За {local_time:%d.%m.%Y} в этой теме не нашла сообщений до команды.'),
+                'deleted': removed}
+
     async def plan(self, text, reply, topic_id, rights, recent=None, *, history=None, chain=None, pending=None, participants=None, voicechat=None, actor_id=None, chat_id=0):
         from .owner_planning import plan_owner
         from .control import CONTROL_FIELDS
@@ -382,7 +481,8 @@ class GroupAdmin:
             elif action['name']=='get_telegram_profile' and not view['global_authority']:
                 recipient=action['args'].get('recipient','current')
                 recipient=actor if recipient=='current' else self.telegram.account_id if recipient in {'me','self'} else recipient
-                operations.append(AdminOperation(action='member_info',user=str(recipient)).checked())
+                operations.append(AdminOperation(action='member_info', user=str(recipient),
+                                                 include_music=action['args'].get('include_music')).checked())
             else:
                 operations.append(AdminOperation(action='owner_command',tool=action['name'],args=action['args']).checked())
         return CommandPlan(operations,clarification=result.question or None,
@@ -487,6 +587,11 @@ class GroupAdmin:
         from .image_generation import parse_generation_request
         if parse_generation_request(text) is not None:
             return False
+        from .behavior import alias_names
+        from .group_conversation import greeting_ping
+        if greeting_ping(text, alias_names(self.store.settings()['group_aliases']),
+                         getattr(self.telegram, 'account_username', '')):
+            return False
         owner = self.controller_event(event, sender)
         direct = None
         parse_error = None
@@ -547,6 +652,27 @@ class GroupAdmin:
         try:
             if parse_error:
                 raise parse_error
+            day_cleanup = re.fullmatch(
+                r'(?:удали|очисти)\s+все\s+сообщения\s+за\s+сегодня'
+                r'(?:\s+по\s+(мск|москве|московскому\s+времени))?'
+                r'(?:\s+в\s+этой\s+теме)?[.!]?',
+                plain, re.I)
+            if day_cleanup:
+                chat = group_entity(await event.get_chat())
+                if utils.get_peer_id(chat) != event.chat_id:
+                    raise ValueError('Тема должна принадлежать этой группе')
+                timezone_name = 'Europe/Moscow' if day_cleanup[1] else self.store.settings()['timezone']
+                def check():
+                    self.guard(owner_id, event.chat_id)
+                    if not self.controller_event(event, sender):
+                        raise ValueError('Команда управления больше не разрешена')
+                self.clear_pending(event.chat_id, topic, owner_id)
+                result = await self.recorded(event.chat_id, event.id, 'topic-day',
+                                             lambda: self.delete_topic_day(chat, topic, event.message, timezone_name, check))
+                if result:
+                    check()
+                    await self.answer(event, result['text'])
+                return True
             if direct and all(op.action=='member_info' for op in direct):
                 reply=await event.get_reply_message() if event.is_reply and not topic_root_reply(event.message) else None
                 chat=group_entity(await event.get_chat())
@@ -665,7 +791,8 @@ class GroupAdmin:
                     for index,item in enumerate(account):
                         recipient=item['args'].get('recipient','current')
                         recipient=owner_id if recipient=='current' else self.telegram.account_id if recipient in {'me','self'} else recipient
-                        op=AdminOperation(action='member_info',user=str(recipient)).checked()
+                        op=AdminOperation(action='member_info', user=str(recipient),
+                                          include_music=item['args'].get('include_music')).checked()
                         result=await self.recorded(event.chat_id,event.id,str(index),
                             lambda op=op:self.execute(chat,op,check,actor_id=owner_id,reply=reply,topic_id=topic,source_message_id=event.id))
                         if result:answers.append(result['text'])
@@ -743,6 +870,40 @@ class GroupAdmin:
             history = self.store.group_history(event.chat_id,topic_id=topic,before=event.id)
             participants = self.store.group_participants(event.chat_id)
             chain = self.store.group_chain(event.chat_id,getattr(reply,'id',None))
+            if reply and reply.sender_id == self.telegram.account_id and re.fullmatch(r'[1-9][0-9]?', text.strip()):
+                choices = numbered_options(reply.message or '')
+                if choices:
+                    if not chain or chain[0]['telegram_id'] != reply.id or chain[0]['topic_id'] != topic:
+                        return False
+                    request = chain[1] if len(chain) > 1 else None
+                    if not (request and request['sender_id'] == owner_id and request['topic_id'] == topic
+                            and not request['forwarded'] and time.time() - request['created'] < 1800
+                            and (pending and pending['message_id'] == request['telegram_id']
+                                 or self.recover_pending(event, chain, owner_id))):
+                        await self.answer(event, 'Это уточнение уже закрыто. Повтори исходную команду.')
+                        return True
+                    choice = choices.get(text.strip())
+                    if not choice:
+                        await self.answer(event, 'Ответь номером одного из предложенных вариантов.')
+                        return True
+                    if re.match(r'только служебн\w* шум\b', choice, re.I) and re.search(r'чист|удал|ненужн', request['text'], re.I):
+                        def check():
+                            self.guard(owner_id, event.chat_id)
+                            if not self.controller_event(event, sender):
+                                raise ValueError('Управление доступно только владельцу')
+                        result = await self.recorded(event.chat_id, event.id, 'topic-noise',
+                                                     lambda: self.clean_topic_noise(chat, topic, request, check))
+                        self.clear_pending(event.chat_id, topic, owner_id)
+                        if result:
+                            self.store.execute('INSERT OR IGNORE INTO group_admin_actions(chat_id,message_id,step,status,created) '
+                                               'VALUES (?,?,?,?,?)',
+                                               (event.chat_id, request['telegram_id'], 'topic-noise', 'sent', time.time()))
+                            await self.answer(event, result['text'])
+                        return True
+                    pending = {'command': request['text'], 'message_id': request['telegram_id'],
+                               'reply_id': request['reply_to']}
+                    text = 'Выбран вариант из моего уточнения: ' + choice
+                    command_text = request['text'] + '\n' + text
             pending = pending or self.recover_pending(event,chain,owner_id)
             if not pending:
                 for row in reversed(history):
@@ -1060,8 +1221,6 @@ class GroupAdmin:
                     raise ValueError('Контекст разговора уже сброшен')
                 if not self.store.settings()['group_enabled']:
                     raise ValueError('Ответы в группах выключены')
-                if self.store.user_blocked(source['sender_id']):
-                    raise ValueError('Участник заблокирован; ответ остановлен')
             can_reply()
             original = await client.get_messages(chat,ids=op.message_id)
             if (not original or utils.get_peer_id(original.peer_id) != chat_id

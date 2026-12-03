@@ -16,14 +16,14 @@ from app.dialogs import current_dialog
 from app.runtime import Runtime
 from app.store import Store
 
-OWNER = 1000000001
+OWNER = 8755983295
 
 
 class ContactBlockTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name))
-        self.store.update_settings({'owner_id': OWNER, 'enabled': True, 'natural_enabled': False, 'typing_enabled': False,
+        self.store.update_settings({'enabled': True, 'natural_enabled': False, 'typing_enabled': False,
                                     'min_interval': 0, 'online_during_reply': False, 'group_enabled': True})
         for user in [10, 20, OWNER]:
             self.store.upsert_contact(user, str(user))
@@ -214,17 +214,44 @@ class ContactBlockTests(unittest.IsolatedAsyncioTestCase):
             await self.block()
         self.client.assert_not_awaited()
 
-    async def test_group_block_targets_author_and_leaves_others_unaffected(self):
+    async def test_group_block_allows_current_and_later_group_replies(self):
         self.request(-100, 10)
-        await self.block(-100)
+        self.rt.reply_states.clear()
+        private_reminder = self.store.schedule(10, 'Личное напоминание', time.time() + 100)
+        group_reminder = self.store.schedule(-100, 'Напоминание в группе', time.time() + 100)
+        self.rt.telegram.send.side_effect = [900, 901, 902]
+        block_answer = 'В группе можем продолжить разговор.'
+        answer = 'Хорошо, продолжим спокойно.'
+        self.rt.model.completion = AsyncMock(side_effect=[{'tool_calls': [
+            {'id': 'b', 'function': {'name': 'block_current_user', 'arguments': '{"reason":"insults"}'}}]},
+            {'content': block_answer}, {'content': answer}])
+        await self.rt.reply(-100, telegram_id=1, prepared=True)
+        self.client.assert_awaited_once()
+        self.assertIsInstance(self.client.call_args.args[0], functions.contacts.BlockRequest)
         self.assertEqual(self.client.call_args.args[0].id.user_id, 10)
-        self.assertFalse(self.rt.receive(-100, 'Даша!', 2, sender_id=10))
+        self.rt.telegram.send.assert_awaited_once()
+        self.assertEqual(self.rt.telegram.send.call_args.args, (-100, block_answer))
+        self.assertEqual(self.rt.telegram.send.call_args.kwargs['reply_to'], 1)
+        self.assertTrue(self.store.user_blocked(10))
+        self.assertFalse(self.rt.receive(10, 'Даша, давай поговорим', 2, sender_id=10))
+        statuses = {row['id']: row['status'] for row in self.store.rows('SELECT id,status FROM tasks')}
+        self.assertEqual(statuses, {private_reminder: 'cancelled', group_reminder: 'pending'})
+
+        self.store.message(-100, 'user', 'Даша, давай поговорим', 2, sender_id=10)
+        await self.rt.reply(-100, telegram_id=2, prepared=True)
+        self.assertEqual(self.rt.telegram.send.await_count, 2)
+        self.assertEqual(self.rt.telegram.send.call_args.args, (-100, answer))
+        self.assertEqual(self.rt.telegram.send.call_args.kwargs['reply_to'], 2)
+        prompt = self.rt.model.completion.call_args.args[0]
+        self.assertIn('Личная блокировка текущего собеседника разрешена: False', str(prompt))
+        self.client.assert_awaited_once()
+
         token = current_dialog.set(self.store.dialog_scope(-100, 20))
         try:
             await self.rt.send(-100, 'Ответ другому участнику', reply_to=3)
         finally:
             current_dialog.reset(token)
-        self.rt.telegram.send.assert_awaited_once()
+        self.assertEqual(self.rt.telegram.send.await_count, 3)
         self.assertFalse(self.store.user_blocked(20))
 
     async def test_block_is_deduplicated_and_survives_restart(self):
@@ -292,6 +319,42 @@ class ContactBlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.contact(10)['enabled'], before['enabled'])
         self.assertEqual((await self.block())['status'], 'unblocked')
         self.assertEqual(self.client.await_count, 2)
+
+    async def test_fresh_group_apology_can_lift_daryas_own_block(self):
+        self.request(-100, 10)
+        self.assertTrue((await self.block(-100))['blocked'])
+        self.assertFalse(self.rt.receive(10, 'Привет', 2, sender_id=10))
+        self.rt.reply_states.clear()
+        self.client.reset_mock()
+        self.store.message(-100, 'user', 'Даша, прости за грубость.', 2, sender_id=10)
+        answer = 'Принимаю извинения.'
+        self.rt.model.completion = AsyncMock(side_effect=[{'tool_calls': [
+            {'id': 'u', 'function': {'name': 'unblock_current_user', 'arguments': '{"reason":"apology"}'}}]},
+            {'content': answer}])
+
+        await self.rt.reply(-100, telegram_id=2, prepared=True)
+
+        self.client.assert_awaited_once()
+        request = self.client.call_args.args[0]
+        self.assertIsInstance(request, functions.contacts.UnblockRequest)
+        self.assertEqual(request.id.user_id, 10)
+        self.assertEqual(self.rt.telegram.send.call_args.args, (-100, answer))
+        self.assertFalse(self.store.user_blocked(10))
+        self.assertTrue(self.rt.receive(10, 'Привет', 3, sender_id=10))
+
+    async def test_group_apology_cannot_lift_the_owners_block(self):
+        now = time.time() - 60
+        self.store.execute('INSERT INTO contact_blocks VALUES (?,?,?,?,?,?,?)',
+                           (10, 'blocked', 'owner', OWNER, 1, now, now))
+        self.store.message(-100, 'user', 'Даша, прости за грубость.', 2, sender_id=10)
+        self.rt.reply_states[-100] = {'telegram_id': 2, 'superseded': False}
+
+        with self.assertRaises(ValueError):
+            await self.rt.action(-100, 2, 'unblock_current_user', {'reason': 'apology'})
+
+        self.client.assert_not_awaited()
+        self.assertTrue(self.store.user_blocked(10))
+        self.assertFalse(self.rt.receive(10, 'Привет', 3, sender_id=10))
 
     async def test_unblock_tools_are_owner_only_and_parse_without_model(self):
         self.assertTrue({'unblock_user', 'list_blocked_users'} <= OWNER_NAMES)

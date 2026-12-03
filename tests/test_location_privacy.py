@@ -15,13 +15,12 @@ from app.runtime import Runtime
 from app.security import create_session
 from app.store import Store
 
-OWNER=1000000001
+OWNER=8755983295
 
 
 class LocationPrivacyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name);self.store=Store(self.root)
-        self.store.update_settings({'owner_id':OWNER})
         self.store.upsert_contact(OWNER,'Владелец');self.store.upsert_contact(10,'Другой')
         self.rt=Runtime(self.store)
         self.rt.model.memory_has_location=AsyncMock(return_value=False)
@@ -102,8 +101,13 @@ class LocationPrivacyTests(unittest.IsolatedAsyncioTestCase):
         self.store.message(OWNER,'user','ноутбук в Симферополе PRIVATE_OWNER_SECRET',100,sender_id=OWNER)
         self.store.message(10,'user','ноутбук для игр',200,sender_id=10)
         self.assertEqual(await self.rt.action(OWNER,1,'search_history',{'query':'симферополь'}),[])
+        self.store.message(OWNER,'assistant','ноутбук СЛУЖЕБНЫЙ_ВЫВОД',102)
+        self.store.message(OWNER,'user','где я говорил ноутбук',1,sender_id=OWNER)
         rows=await self.rt.action(OWNER,1,'search_history',{'query':'ноутбук'})
         self.assertNotIn('Симферополе',str(rows));self.assertIn('ноутбук',str(rows))
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn('СЛУЖЕБНЫЙ_ВЫВОД', str(rows))
+        self.assertNotIn('где я говорил', str(rows))
         other=await self.rt.action(10,1,'search_history',{'query':'ноутбук','contact_id':OWNER})
         self.assertNotIn('PRIVATE_OWNER_SECRET',str(other))
         self.assertNotIn('PRIVATE_OWNER_SECRET',json.dumps(self.rt.model.context(10),ensure_ascii=False))

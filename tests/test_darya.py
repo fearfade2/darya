@@ -140,11 +140,11 @@ class DaryaTests(unittest.IsolatedAsyncioTestCase):
     async def test_telegram_transport_preserves_explicit_reply_target(self):
         tg = Telegram(self.store, Mock())
         tg.ready = Mock(return_value=True)
-        tg.client = AsyncMock()
-        tg.client.send_message.return_value = SimpleNamespace(id=200)
+        tg.client = AsyncMock(return_value=types.UpdateShortSentMessage(200,1,1,None,out=True))
+        tg.client.get_input_entity.return_value = types.InputPeerChat(20)
         self.store.upsert_contact(-20, 'Общий чат', kind='group')
         await tg.send(-20, 'Ответ', reply_to=11, immediate=True)
-        self.assertEqual(tg.client.send_message.call_args.kwargs['reply_to'], 11)
+        self.assertEqual(tg.client.call_args.args[0].reply_to.reply_to_msg_id, 11)
 
     async def test_burst_is_recorded_fully_but_answered_once(self):
         self.rt.model.run = AsyncMock(return_value="Привет!")
@@ -198,11 +198,14 @@ class DaryaTests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def action(*args):
             yield
-        tg.client = SimpleNamespace(is_connected=lambda: True, action=Mock(side_effect=action), send_message=AsyncMock(return_value=SimpleNamespace(id=100)))
+        tg.client = AsyncMock(return_value=types.UpdateShortSentMessage(100,1,1,None,out=True))
+        tg.client.is_connected=Mock(return_value=True)
+        tg.client.action=Mock(side_effect=action)
+        tg.client.get_input_entity.return_value=types.InputPeerUser(10,123)
         with patch("app.telegram.asyncio.sleep", new=AsyncMock()):
             self.assertEqual(await tg.send(10, "а" * 300), 100)
         self.assertEqual(tg.client.action.call_count, 2)
-        tg.client.send_message.assert_awaited_once()
+        tg.client.assert_awaited_once()
 
     async def test_hermes_csv_is_imported_and_sent_to_its_contact(self):
         workspace = self.store.directory / "helper"

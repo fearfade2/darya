@@ -20,6 +20,7 @@ from .publication_telegram import TelegramPublications
 from .groups import target as parse_target
 from .publication_routing import POLICY as ROUTING_POLICY, verify as verify_routing
 from .publication_enrichment import enrich, evidence, needs_page, needs_document
+from .publication_links import clean_referral_url, clean_publication_links
 
 
 class Source(BaseModel):
@@ -53,7 +54,7 @@ class Feed(BaseModel):
     enabled: bool = True
     mode: Literal['auto','draft'] = 'auto'
     interval_minutes: int = Field(default=30,ge=5,le=1440)
-    daily_limit: int = Field(default=4,ge=1,le=500)
+    daily_limit: int = Field(default=0,ge=0,le=500,description='0 — без ограничения количества публикаций')
     max_chars: int = Field(default=2500,ge=300,le=3500)
     instructions: str = Field(default='',max_length=2000)
     topic_id: int = Field(default=0,ge=0)
@@ -87,7 +88,7 @@ def origin_link(value, item):
         parts = origin.path.strip('/').casefold().split('/')
         root = '/'.join(parts[:2] if parts[0]=='c' else parts[:1])
         return link.path.strip('/').casefold() == root or link.path.strip('/').casefold().startswith(root+'/')
-    return value == item['url']
+    return clean_referral_url(value) == clean_referral_url(item['url'])
 
 
 def text_links(text, extra=()):
@@ -96,7 +97,7 @@ def text_links(text, extra=()):
     for value in values:
         value = value.rstrip('.,;!…')
         while value.endswith(')') and value.count(')') > value.count('('):value=value[:-1]
-        try:value=public_link(value)
+        try:value=clean_referral_url(public_link(value))
         except ValueError:continue
         if value not in links:links.append(value)
     return links
@@ -144,7 +145,7 @@ def publication_tools(tool):
          'feed_id':{'type':'integer'},'post_id':{'type':'integer'},'days':{'type':'integer','minimum':1,'maximum':30,'description':'backfill: собрать архив источника за последние N дней, не меняя курсор новых постов'},
          'query':{'type':'string','minLength':1,'maxLength':100,'description':'backfill: необязательный поиск конкретных материалов в архиве, например JB или джейл'},
          'config':{'type':'object','properties':properties,'required':['name','topic','destination','sources'],'additionalProperties':False}},['action']),
-        tool('configure_publications','Изменить отдельные настройки публикаций, сохраняя источники, очередь и темы. settings: daily_limit (1–500 постов/день), interval_minutes (5–1440), mode auto/draft, enabled, длина и стиль, медиа. feed_id выбирает источник; destination выбирает группу. Без селектора — настроенная группа. Общие настройки наследуют будущие источники этой группы.',
+        tool('configure_publications','Изменить отдельные настройки публикаций, сохраняя источники, очередь и темы. settings: daily_limit (0 — без лимита, 1–500 постов/день), interval_minutes (5–1440), mode auto/draft, enabled, длина и стиль, медиа. feed_id выбирает источник; destination выбирает группу. Без селектора — настроенная группа. Общие настройки наследуют будущие источники этой группы.',
              {'settings':{'type':'object','properties':properties,'additionalProperties':False},
               'feed_id':{'type':'integer','minimum':1},'destination':{'type':'string','minLength':1}},['settings'])]
 
@@ -436,9 +437,10 @@ class Publications:
             prompt+='\nСделай короткий пересказ до 650 символов и выбери ровно один ID в массиве source_ids: его оригинальные фото и файлы приложит сервер. Не включай API-ключи, токены, телефоны и другие личные данные.'
         fields={'publish','text','source_ids'} | ({'topic_id'} if routes else set()) | ({'links'} if not attribution else set())
         prompt+='\nПри publish=true верни ровно эти ключи: '+', '.join(sorted(fields))+'. При publish=false верни только {"publish":false}. Никакого пояснения вне JSON.'
-        materials=[{'id':c['id'],'title':c['title'],'text':evidence(c),'published':c['published']} for c in candidates]
+        materials=[{'id':c['id'],'title':clean_publication_links(c['title']),
+                    'text':clean_publication_links(evidence(c)),'published':c['published']} for c in candidates]
         for material,item in zip(materials,candidates):
-            if attribution:material['url']=item['url']
+            if attribution:material['url']=clean_referral_url(item['url'])
             else:
                 for key in ('text','title'):
                     material[key]=re.sub(r'https?://\S+',lambda m:'' if origin_link(m[0].rstrip('.,;!'),item) else m[0],material[key])
@@ -448,7 +450,7 @@ class Publications:
             'recent_posts':recent,'routes':routes,'topic_usage':topic_usage,'now':datetime.now(ZoneInfo(self.store.settings()['timezone'])).isoformat()},ensure_ascii=False)}]
         for attempt in range(2):
             guard()
-            result=await self.runtime.model.completion(messages,with_tools=False,max_tokens=4096)
+            result=await self.runtime.model.completion(messages,with_tools=False,max_tokens=4096,background=True)
             guard()
             try:
                 data=self.runtime.telegram_autonomy.parse(result)
@@ -495,10 +497,12 @@ class Publications:
                 (feed['target_id'],known[i]['content_hash'])):
                 self.store.execute("UPDATE publication_items SET status='skipped' WHERE id=?",(i,));return None
         if attribution:
-            links=list(dict.fromkeys(known[i]['url'] for i in ids));text+='\n\nИсточники:\n'+'\n'.join(links)
+            links=list(dict.fromkeys(clean_referral_url(known[i]['url']) for i in ids));text+='\n\nИсточники:\n'+'\n'.join(links)
         else:
             if re.search(r'(?im)^источники?\s*:',text):raise ValueError('Пост содержит указание источника')
             links=data['links']
+            if isinstance(links,list) and all(isinstance(link,str) for link in links):
+                links=[clean_referral_url(link) for link in links]
             allowed={link for i in ids for link in material_links(known[i])}
             if (not isinstance(links,list) or len(links)>4 or any(not isinstance(link,str) for link in links)
                     or len(set(links))!=len(links) or any(link not in allowed for link in links)):
@@ -510,6 +514,7 @@ class Publications:
                 candidate=text+'\n\n'+link
                 if len(candidate.encode('utf-16-le'))//2 <= (1024 if caption else 4096):text=candidate
         if len(text.encode('utf-16-le'))//2>4096:raise ValueError('Пост со ссылками превышает лимит Telegram')
+        text=clean_publication_links(text)
         fingerprint=hashlib.sha256(re.sub(r'\s+',' ',text).encode()).hexdigest()
         if self.store.rows('SELECT 1 FROM publication_posts WHERE feed_id=? AND fingerprint=?',(feed['id'],fingerprint)):return None
         return self.store.execute('''INSERT INTO publication_posts(feed_id,feed_revision,target_id,text,source_ids,fingerprint,created,topic_id)
@@ -622,6 +627,22 @@ class Publications:
         if post['status']=='sent':return {'sent':True,'telegram_id':post['telegram_id'],'already_sent':True}
         if post['status']!='draft':raise ValueError('Пост не готов или доставка не подтверждена; повтора нет')
         if feed['revision']!=post['feed_revision']:raise ValueError('Настройки изменились; подготовь новый пост')
+        cleaned=clean_publication_links(post['text'])
+        if cleaned!=post['text']:
+            fingerprint=hashlib.sha256(re.sub(r'\s+',' ',cleaned).encode()).hexdigest()
+            with self.store.db:
+                duplicate=self.store.rows('SELECT id FROM publication_posts WHERE feed_id=? AND fingerprint=? AND id!=?',
+                                          (feed['id'],fingerprint,post_id))
+                if duplicate:
+                    reason='Повторная публикация пропущена после очистки ссылки'
+                    self.store.db.execute("UPDATE publication_posts SET text=?,status='discarded',error=? WHERE id=? AND status='draft'",
+                                          (cleaned,reason,post_id))
+                    for item_id in json.loads(post['source_ids']):
+                        self.store.db.execute("UPDATE publication_items SET status='skipped' WHERE id=? AND status='new'",(item_id,))
+                    return {'sent':False,'text':reason,'duplicate_post_id':duplicate[0]['id']}
+                self.store.db.execute("UPDATE publication_posts SET text=?,fingerprint=? WHERE id=? AND status='draft'",
+                                      (cleaned,fingerprint,post_id))
+            post=post|{'text':cleaned,'fingerprint':fingerprint}
         def guard():
             current=self.active(feed,external_guard,delivery=True,manual=manual)
             if post.get('topic_id',0) in self.excluded_topics(current):
@@ -666,7 +687,7 @@ class Publications:
                 self.runtime.require_active_dialog(target_id)
                 limit_key='target_id' if feed['config'].get('new_only') else 'feed_id'
                 used=self.store.rows('SELECT COUNT(*) n FROM publication_posts WHERE '+limit_key+'=? AND dispatched>=?',(target_id if limit_key=='target_id' else feed['id'],today))[0]['n']
-                if used>=feed['config']['daily_limit']:raise PublicationStopped('Дневной лимит публикаций исчерпан')
+                if feed['config']['daily_limit'] and used>=feed['config']['daily_limit']:raise PublicationStopped('Дневной лимит публикаций исчерпан')
                 updated=self.store.execute("UPDATE publication_posts SET status='dispatch',dispatched=? WHERE id=? AND status='draft'",(time.time(),post_id))
                 if updated.rowcount!=1:raise ValueError('Пост уже отправляется')
                 try:

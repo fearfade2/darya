@@ -15,8 +15,8 @@ from app.ai import ModelUnavailable
 from app.runtime import Runtime
 from app.store import Store
 
-OWNER=1000000001
-SELF=1000000002
+OWNER=8755983295
+SELF=8984172928
 CHAT=-1000000000123
 
 
@@ -263,8 +263,7 @@ class GroupAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(parse_command('не разговаривай здесь'))
 
     async def asyncSetUp(self):
-        self.tmp=tempfile.TemporaryDirectory();self.store=Store(Path(self.tmp.name))
-        self.store.update_settings({'owner_id':OWNER});self.rt=Runtime(self.store)
+        self.tmp=tempfile.TemporaryDirectory();self.store=Store(Path(self.tmp.name));self.rt=Runtime(self.store)
         self.tg=self.rt.telegram;self.tg.ready=Mock(return_value=True);self.tg.account_id=SELF
         self.client=AsyncMock();self.tg.client=self.client;self.admin=self.rt.group_admin
         self.chat=types.Channel(123,'Test',types.ChatPhotoEmpty(),datetime.now(timezone.utc),megagroup=True)
@@ -430,12 +429,12 @@ class GroupAdminTests(unittest.IsolatedAsyncioTestCase):
         self.rt.model.completion.assert_awaited_once()
 
     async def test_public_participant_name_can_resolve_to_id(self):
-        self.store.group_message(CHAT,1,'привет',sender_id=1000000003,sender_name='Офицер Ксививайдовичь',username='DelegateTest')
-        self.rt.model.completion.return_value={'content':'{"intent":"command","actions":[{"action":"mute","user":"1000000003"}]}'}
+        self.store.group_message(CHAT,1,'привет',sender_id=808458323,sender_name='Офицер Ксививайдовичь',username='NiIsson')
+        self.rt.model.completion.return_value={'content':'{"intent":"command","actions":[{"action":"mute","user":"808458323"}]}'}
         self.assertTrue(await self.handle(self.event('замуть офицера',reply_user=None)))
         data=json.loads(self.rt.model.completion.call_args.args[0][1]['content'])['state']['context']
         self.assertEqual(data['known_participants'][0]['names'],['Офицер Ксививайдовичь'])
-        self.assertEqual(self.client.call_args.args[0].participant.id,1000000003)
+        self.assertEqual(self.client.call_args.args[0].participant.id,808458323)
         self.assertTrue(self.client.call_args.args[0].banned_rights.send_messages)
 
     async def test_group_gift_global_off_explains_policy_and_never_pays(self):
@@ -850,6 +849,72 @@ class GroupAdminTests(unittest.IsolatedAsyncioTestCase):
         wrong=self.message(90,10,'wrong');wrong.peer_id=types.PeerChannel(999)
         self.client.get_messages.return_value=wrong
         with self.assertRaises(ValueError):await self.execute('pin')
+
+    async def test_numbered_cleanup_removes_only_verified_noise_in_the_current_topic(self):
+        def in_topic(message, topic=44, reply_to=44):
+            message.reply_to = types.MessageReplyHeader(reply_to_msg_id=reply_to, reply_to_top_id=topic, forum_topic=True)
+            return message
+
+        quoted = in_topic(self.message(94, SELF, 'Уточни, что удалить. Варианты: (1) только служебный шум; (2) все сообщения.'))
+        original = in_topic(self.message(93, OWNER, 'Все ненужные где мы тут общались сегодня'))
+        noise = in_topic(self.message(88, 10, 'ахахах'))
+        useful = in_topic(self.message(89, 10, 'Даша, вот полезная ссылка https://example.org'))
+        pinned = in_topic(self.message(91, 10, 'Даша'))
+        pinned.pinned = True
+        wrong = in_topic(self.message(92, 10, 'ахахах'), topic=45, reply_to=45)
+        for message in (noise, useful, pinned, wrong, original, quoted):
+            self.store.group_message(CHAT, message.id, message.message, sender_id=message.sender_id,
+                                     topic_id=44, reply_to=93 if message is quoted else None, outgoing=message is quoted)
+        event = self.event('1', reply_user=SELF)
+        in_topic(event.message, reply_to=quoted.id)
+        event.get_reply_message.return_value = quoted
+        self.client.get_messages.side_effect = lambda chat, ids: [m for m in (noise, pinned, wrong) if m.id in ids]
+        self.client.delete_messages.return_value = [types.messages.AffectedMessages(1, 1)]
+        self.assertTrue(await self.handle(event))
+        self.rt.model.completion.assert_not_awaited()
+        self.client.delete_messages.assert_awaited_once_with(self.chat, [88], revoke=True)
+        self.assertIn('Сообщений: 1', self.client.send_message.call_args.args[1])
+        newer = self.event('1', id=101, reply_user=SELF)
+        in_topic(newer.message, reply_to=quoted.id)
+        newer.get_reply_message.return_value = quoted
+        self.assertTrue(await self.handle(newer))
+        self.client.delete_messages.assert_awaited_once()
+
+    async def test_delete_today_uses_moscow_midnight_and_only_the_current_topic(self):
+        from zoneinfo import ZoneInfo
+        self.store.update_settings({'timezone': 'America/Los_Angeles'})
+        event = self.event('удали все сообщения за сегодня по мск', id=200, reply_user=SELF)
+        event.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=180, reply_to_top_id=44, forum_topic=True)
+        midnight = event.message.date.astimezone(ZoneInfo('Europe/Moscow')).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+
+        def post(id, when, topic=44):
+            message = self.message(id, 10, 'Сообщение из истории Telegram')
+            message.date = when
+            message.reply_to = types.MessageReplyHeader(reply_to_msg_id=topic, forum_topic=True)
+            return message
+
+        newest = [post(i, midnight) for i in range(171, 70, -1)]
+        newest[0].pinned = True
+        after_command = post(201, event.message.date)
+        wrong_topic = post(172, midnight, topic=45)
+        before_midnight = post(70, midnight - timedelta(seconds=1))
+
+        async def history(*_args, **_kwargs):
+            for message in [after_command, wrong_topic, *newest, before_midnight]:
+                yield message
+
+        self.client.iter_messages = Mock(side_effect=history)
+        self.client.delete_messages.return_value = [types.messages.AffectedMessages(1, 1)]
+        self.assertTrue(await self.handle(event))
+        self.client.iter_messages.assert_called_once_with(self.chat, max_id=event.id, reply_to=44)
+        self.assertEqual([call.args[1] for call in self.client.delete_messages.await_args_list],
+                         [list(range(171, 71, -1)), [71]])
+        self.rt.model.completion.assert_not_awaited()
+        event.get_reply_message.assert_not_awaited()
+        self.assertIn('Всего: 101', self.client.send_message.call_args.args[1])
+        self.assertTrue(await self.handle(event))
+        self.assertEqual(self.client.delete_messages.await_count, 2)
 
     async def test_antispam_opt_in_owner_only_persistent_and_works_when_chatbot_disabled(self):
         self.store.update_settings({'enabled':False,'group_enabled':False})

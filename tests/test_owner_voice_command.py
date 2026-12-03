@@ -10,7 +10,7 @@ from app.runtime import Runtime
 from app.store import Store
 from app.voice import CallUnavailable
 
-OWNER = 1000000001
+OWNER = 8755983295
 GROUP = -123
 
 
@@ -18,7 +18,7 @@ class OwnerVoiceCommandTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name))
-        self.store.update_settings({'owner_id': OWNER, 'calls_enabled': True, 'call_voice_volume': 1})
+        self.store.update_settings({'calls_enabled': True, 'call_voice_volume': 1})
         for i in (OWNER, 10):
             self.store.upsert_contact(i, str(i))
         self.store.upsert_contact(GROUP, 'Current group', kind='group')

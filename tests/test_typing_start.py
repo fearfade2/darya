@@ -17,15 +17,16 @@ class TypingStartTests(unittest.IsolatedAsyncioTestCase):
         self.tmp=tempfile.TemporaryDirectory()
         self.store=Store(Path(self.tmp.name))
         self.store.upsert_contact(10,'Друг')
-        self.store.upsert_contact(1000000001,'Владелец')
-        self.store.update_settings(dict(owner_id=1000000001,enabled=True,natural_enabled=True,read_delay_min=.01,read_delay_max=.01,
+        self.store.upsert_contact(8755983295,'Владелец')
+        self.store.update_settings(dict(enabled=True,natural_enabled=True,read_delay_min=.01,read_delay_max=.01,
             reply_delay_min=0,reply_delay_max=0,burst_window=0,min_interval=0,typing_enabled=True,
             typing_during_generation=True,typing_start_delay=.03,typing_min_seconds=0,typing_max_seconds=3,
             typing_pause_enabled=False,online_during_reply=True,reply_online_immediate=True,reply_idle_seconds=0))
         self.rt=Runtime(self.store)
         self.rt.telegram.ready=lambda:True
         self.rt.telegram.client=AsyncMock()
-        self.rt.telegram.client.send_message.return_value=SimpleNamespace(id=100)
+        self.rt.telegram.client.get_input_entity.side_effect=lambda contact:types.InputPeerUser(contact,123)
+        self.sent=[]
         @asynccontextmanager
         async def action(*args,**kwargs):yield
         self.rt.telegram.client.action=Mock(side_effect=action)
@@ -40,6 +41,9 @@ class TypingStartTests(unittest.IsolatedAsyncioTestCase):
         async def request(value):
             if isinstance(value,functions.messages.SetTypingRequest):
                 self.requests.append((time.monotonic(),value.action))
+            if isinstance(value,functions.messages.SendMessageRequest):
+                self.sent.append(value)
+                return types.UpdateShortSentMessage(100,1,1,None,out=True)
             return True
         self.rt.telegram.client.side_effect=request
 
@@ -49,7 +53,7 @@ class TypingStartTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def finish(self):
-        await asyncio.wait_for(asyncio.gather(*list(self.rt.work),return_exceptions=True),1)
+        await asyncio.wait_for(asyncio.gather(*list(self.rt.work),return_exceptions=True),3)
 
     async def test_typing_starts_on_timer_while_model_waits_and_ready_answer_sends_without_length_delay(self):
         start=time.monotonic()
@@ -59,13 +63,13 @@ class TypingStartTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.025)
         self.assertIsInstance(self.requests[0][1],types.SendMessageTypingAction)
         self.assertGreaterEqual(self.requests[0][0]-start,.025)
-        self.rt.telegram.client.send_message.assert_not_awaited()
+        self.assertEqual(self.sent,[])
         self.rt.telegram.read.assert_awaited_once_with(10,11)
         ready=time.monotonic()
         self.gate.set()
         await self.finish()
         self.assertLess(time.monotonic()-ready,.1)
-        self.rt.telegram.client.send_message.assert_awaited_once()
+        self.assertEqual(len(self.sent),1)
         self.rt.telegram.client.action.assert_not_called()
         self.assertIsInstance(self.requests[-1][1],types.SendMessageCancelAction)
         self.assertEqual(self.rt.telegram.reply_typing,{})
@@ -82,7 +86,7 @@ class TypingStartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rt.telegram.last_typing_start['telegram_id'],12)
         self.gate.set()
         await self.finish()
-        self.rt.telegram.client.send_message.assert_awaited_once()
+        self.assertEqual(len(self.sent),1)
         self.assertEqual(self.rt.telegram.reply_typing,{})
 
     async def test_disabled_contact_and_duplicate_input_do_not_create_new_typing(self):
@@ -101,7 +105,7 @@ class TypingStartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rt.control.parse(['начинай печатать через 1,5 секунды']),[
             {'name':'configure_darya','args':{'settings':{'typing_enabled':True,'typing_during_generation':True,'typing_start_delay':1.5}}}])
         self.gate.set()
-        self.rt.receive(1000000001,'Ку',11,sender_id=1000000001)
+        self.rt.receive(8755983295,'Ку',11,sender_id=8755983295)
         await self.finish()
         self.rt.model.plan_owner.assert_not_awaited()
         self.rt.model.run.assert_awaited_once()

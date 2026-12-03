@@ -23,6 +23,7 @@ class Settings(BaseModel):
     min_interval: int | None = Field(default=None, ge=0, le=60)
     ai_base_url: str | None = Field(default=None, max_length=250)
     ai_model: str | None = Field(default=None, min_length=1, max_length=100)
+    ai_fallback_enabled: bool | None = None
     temperature: float | None = Field(default=None, ge=0, le=1.5)
     owner_id: int | None = Field(default=None, gt=0)
     hermes_enabled: bool | None = None
@@ -60,6 +61,7 @@ class Settings(BaseModel):
     image_generation_model: str | None = Field(default=None, max_length=200)
     image_generation_base_url: str | None = Field(default=None, max_length=250)
     image_generation_api_mode: Literal['images', 'chat'] | None = None
+    image_generation_fallback_enabled: bool | None = None
     burst_window: float | None = Field(default=None, ge=0, le=8)
     group_burst_window: float | None = Field(default=None, ge=0, le=8)
     typing_enabled: bool | None = None
@@ -99,7 +101,7 @@ class Settings(BaseModel):
     private_initiative_min_minutes: int | None = Field(default=None, ge=5, le=1440)
     private_initiative_max_minutes: int | None = Field(default=None, ge=5, le=10080)
     private_initiative_max_unanswered: int | None = Field(default=None, ge=1, le=5)
-    private_initiative_daily_limit: int | None = Field(default=None, ge=1, le=30)
+    private_initiative_daily_limit: int | None = Field(default=None, ge=0, le=30)
     publishing_enabled: bool | None = None
     telegram_autonomy_enabled: bool | None = None
     telegram_autonomy_minutes: int | None = Field(default=None, ge=1, le=1440)

@@ -34,14 +34,14 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_screenshot_command_grants_without_promotion_or_admin_right(self):
         self.client.get_permissions.side_effect=lambda *args:self.member
-        await self.handle(self.event('теперь ты можешь слушаться его @DelegateTest'))
+        await self.handle(self.event('теперь ты можешь слушаться его @Niisson'))
         self.assertTrue(authorized(self.store,10,CHAT))
         self.assertFalse(authorized(self.store,10))
         self.client.assert_not_awaited()
         self.client.get_permissions.assert_not_awaited()
         self.rt.model.completion.assert_not_awaited()
         self.assertIn('выполняю поручения',self.client.send_message.call_args.args[1])
-        await self.handle(self.event('теперь ты можешь слушаться его @DelegateTest'))
+        await self.handle(self.event('теперь ты можешь слушаться его @Niisson'))
         self.client.send_message.assert_awaited_once()
 
     async def test_grant_persists_and_owner_change_invalidates_it(self):
@@ -322,10 +322,10 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
 
 class DelegationParsingTests(unittest.TestCase):
     def test_clear_commands_and_discussion(self):
-        for text in ('слушайся @DelegateTest','теперь ты можешь слушаться его @DelegateTest','Дарья, я разрешаю тебе слушаться @DelegateTest'):
-            self.assertEqual(parse_delegation(text),{'action':'grant_control','user':'@delegatetest'})
-        self.assertEqual(parse_delegation('не слушайся @DelegateTest везде')['scope'],'global')
+        for text in ('слушайся @Niisson','теперь ты можешь слушаться его @Niisson','Дарья, я разрешаю тебе слушаться @Niisson'):
+            self.assertEqual(parse_delegation(text),{'action':'grant_control','user':'@niisson'})
+        self.assertEqual(parse_delegation('не слушайся @Niisson везде')['scope'],'global')
         self.assertEqual(parse_delegation('перестань слушаться его')['action'],'revoke_control')
         self.assertEqual(parse_delegation('кого ты слушаешься')['action'],'list_controllers')
-        for text in ('если я скажу слушайся @DelegateTest','не выдавай разрешение @DelegateTest','почему ты слушаешься @DelegateTest','"слушайся @DelegateTest"'):
+        for text in ('если я скажу слушайся @Niisson','не выдавай разрешение @Niisson','почему ты слушаешься @Niisson','"слушайся @Niisson"'):
             self.assertIsNone(parse_delegation(text))

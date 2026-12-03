@@ -17,8 +17,8 @@ from app.runtime import Runtime
 from app.store import Store
 from app.telegram_account import ACCOUNT_NAMES
 
-OWNER = 1000000001
-SELF = 1000000002
+OWNER = 8755983295
+SELF = 8984172928
 GROUP = -123
 NOW = datetime.now(timezone.utc)
 
@@ -27,7 +27,6 @@ class TelegramAccountTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name))
-        self.store.update_settings({'owner_id': OWNER})
         self.rt = Runtime(self.store)
         self.tg = self.rt.telegram
         self.tg.ready = Mock(return_value=True)
@@ -136,6 +135,25 @@ class TelegramAccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.rt.model.inspect_image.call_args.args[0].startswith('data:image/jpeg;base64,'))
         self.assertNotIn('data:image', json.dumps(result))
         self.assertFalse((self.store.directory / 'incoming').exists())
+
+    async def test_profile_music_reads_only_currently_visible_tracks_and_keeps_the_profile_cache_separate(self):
+        track = types.Document(901, 321, b'private-file-reference', NOW, 'audio/mpeg', 123, 1,
+                               [types.DocumentAttributeAudio(77, title='Название', performer='Исполнитель')])
+
+        def rpc(request):
+            if isinstance(request, functions.users.GetSavedMusicRequest):
+                return types.users.SavedMusic(1, [track])
+            return self.rpc(request)
+
+        self.client.side_effect = rpc
+        result = await self.act('get_telegram_profile', {'recipient': '@user10', 'include_music': True})
+        self.assertEqual(result['music']['tracks'][0]['title'], 'Название')
+        self.assertEqual(result['music']['tracks'][0]['performer'], 'Исполнитель')
+        self.assertEqual(result['music']['tracks'][0]['duration_seconds'], 77)
+        self.assertNotIn('private-file-reference', json.dumps(result))
+        self.assertEqual(self.mutations(functions.users.GetSavedMusicRequest)[0].id.user_id, 10)
+        self.assertNotIn('music', await self.act('get_telegram_profile', {'recipient': '@user10'}))
+        self.assertEqual(len(self.mutations(functions.users.GetSavedMusicRequest)), 1)
 
     async def test_normal_profile_tool_binds_to_current_group_author_and_rejects_arbitrary_recipient(self):
         self.store.message(GROUP, 'user', 'Привет', 2, sender_id=20)

@@ -700,6 +700,19 @@ class OwnerControl:
         from .research import RESEARCH_NAMES, research_fallback, reply_source
         if name in RESEARCH_NAMES:return research_fallback([{'result':reply_source(result)}])[:3500]
         if name in {'skip_message','react','send_media','send_sticker','send_gif','send_photo','generate_image'}:return ''
+        if name == 'search_history':
+            query = args['query'].strip()
+            if query and isinstance(result, list):
+                for row in result:
+                    if not isinstance(row, dict) or row.get('role', 'user') != 'user':
+                        continue
+                    snippet = row.get('text')
+                    if not isinstance(snippet, str):
+                        continue
+                    match = re.search(re.escape(query), snippet, re.IGNORECASE)
+                    if match:
+                        return f'Нашла в одном из твоих прошлых сообщений фразу «{match[0]}».'
+            return 'Я не нашла такой фразы в твоих прошлых сообщениях.'
         if name=='schedule_message':return 'Напоминание назначено: '+args['when']+' · '+args['text']
         if name=='remember':return 'Запомнила.' if result.get('saved') else result.get('reason','Факт не сохранён.')
         if name in {'forget','forget_locations'}:return 'Запрошенные сведения удалены из памяти.'

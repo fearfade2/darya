@@ -14,6 +14,54 @@ def sticker_reply(text='Ахах, кот победил!', asset_id='sticker:123
 
 
 class ConversationStickerTests(TelegramFixture):
+    async def test_sent_document_rotates_to_another_sticker_with_the_same_emotion(self):
+        self.cache(125,'😄')
+        await self.media.send(10,'sticker:123','sticker')
+        self.store.execute("UPDATE messages SET created=? WHERE kind='sticker'",(time.time()-600,))
+        self.store.message(10,'assistant','Ответ',502)
+        self.store.message(10,'assistant','Ответ',503)
+        # Another emotion was last, so the laughter variants are eligible again.
+        self.store.execute("UPDATE messages SET text='[Стикер: 🥰]' WHERE kind='sticker'")
+        offered={row['asset_id'] for row in self.media.conversation_offer(10)}
+        self.assertIn('sticker:125',offered)
+        self.assertNotIn('sticker:123',offered)
+        self.assertEqual(offered,{row['asset_id'] for row in type(self.media)(self.rt).conversation_offer(10)})
+
+    async def test_usage_in_another_chat_does_not_make_a_sticker_the_default_again(self):
+        self.cache(125,'😄')
+        await self.media.send(20,'sticker:123','sticker')
+        self.seed(10)
+        offered=self.media.conversation_offer(10)
+        laughter=[row['asset_id'] for row in offered if row['label']=='😄']
+        self.assertEqual(laughter[0],'sticker:125')
+
+    async def test_two_visual_variants_of_one_emotion_are_offered(self):
+        self.cache(125,'😄')
+        self.seed()
+        offered={row['asset_id'] for row in self.media.conversation_offer(10)}
+        self.assertIn('sticker:123',offered);self.assertIn('sticker:125',offered)
+
+    async def test_incoming_chat_sticker_is_available_without_copying_sender_or_text(self):
+        doc=document(126)
+        doc.attributes=[types.DocumentAttributeSticker('😉',types.InputStickerSetID(222,333))]
+        incoming=message(id=90,doc=doc,chat=GROUP,text='private caption',sender=20)
+        self.media.capture(incoming,GROUP)
+        self.seed()
+        offered=self.media.conversation_offer(10)
+        item=next(row for row in offered if row['asset_id']=='sticker:126')
+        self.assertEqual(item['pack'],'set:222')
+        self.assertNotIn('private caption',json.dumps(offered));self.assertNotIn('source_chat',item)
+        self.media.capture(message(id=91,doc=doc,out=True,sender=SELF),10)
+        saved=self.store.rows("SELECT source_chat,source_message FROM telegram_media_assets WHERE asset_id='sticker:126'")[0]
+        self.assertEqual(saved,{'source_chat':GROUP,'source_message':90})
+        delivery=self.store.rows('SELECT asset_id,telegram_id FROM telegram_media_deliveries')[0]
+        self.assertEqual(delivery,{'asset_id':'sticker:126','telegram_id':91})
+
+    async def test_uncertain_delivery_does_not_record_a_successful_use(self):
+        self.client.send_file.side_effect=ConnectionError('missing ack')
+        with self.assertRaises(ConnectionError):await self.media.send(10,'sticker:123','sticker')
+        self.assertEqual(self.store.rows('SELECT * FROM telegram_media_deliveries'),[])
+
     async def asyncSetUp(self):
         await super().asyncSetUp()
         # Yield during the optional pause without waiting wall-clock seconds.
@@ -59,6 +107,35 @@ class ConversationStickerTests(TelegramFixture):
         self.assertIn('sticker:123', prompt)
         self.assertIn('sticker:124', prompt)
         self.assertNotIn('source_chat', prompt)
+
+    async def test_described_gif_is_sent_after_text_and_remembered(self):
+        self.seed()
+        gif = document(220, 'gif')
+        item = self.media.cache(gif)
+        self.store.update_settings({'stickers_enabled': False})
+        self.store.execute("UPDATE telegram_media_assets SET description=? WHERE asset_id=?",
+                           ('Кот смешно падает с дивана', item['asset_id']))
+        result = sticker_reply(asset_id=item['asset_id'])
+        result['tool_calls'][0]['function']['name'] = 'reply_with_gif'
+        self.rt.model.completion.return_value = result
+        await self.rt.reply(10, text='Кот снова свалился', telegram_id=41, prepared=True)
+        self.rt.telegram.send.assert_awaited_once()
+        self.client.send_file.assert_awaited_once()
+        self.assertEqual(self.store.history(10)[-1]['kind'], 'gif')
+        self.rt.model.completion.return_value = {'content': 'Это GIF с котом.'}
+        self.store.message(10, 'user', 'Что ты отправила?', 42, sender_id=10, reply_to_telegram_id=501)
+        await self.rt.model.run(10, AsyncMock())
+        prompt = self.rt.model.completion.call_args.args[0][0]['content']
+        self.assertIn('Кот смешно падает с дивана', prompt)
+        self.assertIn(item['asset_id'], prompt)
+        self.assertEqual(self.media.delivered_context(20), [])
+
+    async def test_background_inspection_prioritizes_sent_sticker(self):
+        await self.media.send(10, 'sticker:123', 'sticker')
+        self.media.inspect = AsyncMock()
+        self.media.tick_inspection(time.time(), self.store.settings())
+        await self.media.inspection_task
+        self.media.inspect.assert_awaited_once_with('sticker:123', background=True)
 
     async def test_sticker_pause_starts_only_after_text_ack_and_precedes_media(self):
         self.seed()
@@ -143,7 +220,7 @@ class ConversationStickerTests(TelegramFixture):
     async def test_unoffered_id_keeps_the_text_without_search_or_send(self):
         self.seed()
         self.rt.model.completion.return_value = sticker_reply(asset_id='sticker:999')
-        await self.rt.reply(10, text='Ахаха', telegram_id=41, prepared=True)
+        await self.rt.reply(10, text='Вот это смешно', telegram_id=41, prepared=True)
         self.rt.telegram.send.assert_awaited_once()
         self.rt.model.completion.assert_awaited_once()
         self.client.send_file.assert_not_awaited()
@@ -276,10 +353,10 @@ class ConversationStickerTests(TelegramFixture):
         self.rt.model.completion.return_value = sticker_reply()
         answer = await self.rt.model.run(10, AsyncMock())
         self.assertEqual(answer, 'Ахах, кот победил!')
-        self.assertNotIn('conversation_sticker', self.rt.reply_states[10])
+        self.assertNotIn('conversation_media', self.rt.reply_states[10])
         self.rt.reply_states[10] = {}
         await self.rt.model.run(10, AsyncMock(), voice_reply=True)
-        self.assertNotIn('conversation_sticker', self.rt.reply_states[10])
+        self.assertNotIn('conversation_media', self.rt.reply_states[10])
 
     async def test_empty_text_cannot_finish_reply_or_queue_a_sticker(self):
         self.seed()
@@ -287,7 +364,7 @@ class ConversationStickerTests(TelegramFixture):
         self.rt.model.completion.side_effect = [sticker_reply(text=' '), {'content': 'Осмысленный ответ'}]
         answer = await self.rt.model.run(10, AsyncMock(), require_text=True)
         self.assertEqual(answer, 'Осмысленный ответ')
-        self.assertNotIn('conversation_sticker', self.rt.reply_states[10])
+        self.assertNotIn('conversation_media', self.rt.reply_states[10])
 
     async def test_gift_result_keeps_text_when_finished_with_a_sticker(self):
         self.seed()

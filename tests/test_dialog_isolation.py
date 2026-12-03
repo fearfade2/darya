@@ -15,7 +15,7 @@ from app.security import create_session
 from app.store import Store
 from app.voice import speech_text
 
-OWNER=1000000001
+OWNER=8755983295
 
 class DialogIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -23,7 +23,7 @@ class DialogIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.db=Store(self.root)
         for id in [OWNER,10,20]:self.db.upsert_contact(id,str(id))
         self.db.upsert_contact(-100,'group',kind='group')
-        self.db.update_settings({'owner_id':OWNER,'enabled':True,'natural_enabled':False,'typing_enabled':False,'min_interval':0,
+        self.db.update_settings({'enabled':True,'natural_enabled':False,'typing_enabled':False,'min_interval':0,
                                  'gifts_enabled':False,'quiet_start':0,'quiet_end':0})
         self.rt=Runtime(self.db)
         self.rt.telegram.send=AsyncMock(return_value=1000)

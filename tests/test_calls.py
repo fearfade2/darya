@@ -17,7 +17,7 @@ from app.runtime import Runtime
 from app.store import Store
 from app.voice import CallUnavailable, Utterance
 
-OWNER = 1000000001
+OWNER = 8755983295
 
 
 class TargetTests(unittest.TestCase):
@@ -69,7 +69,6 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name))
-        self.store.update_settings({'owner_id': OWNER})
         for id in [OWNER, 10]:
             self.store.upsert_contact(id, str(id))
         self.store.upsert_contact(-100, 'group', kind='group')
@@ -77,7 +76,7 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
         self.rt = Runtime(self.store)
         self.rt.telegram.ready = Mock(return_value=True)
         self.rt.telegram.client = AsyncMock()
-        self.rt.telegram.account_id = 1000000002
+        self.rt.telegram.account_id = 8984172928
         self.rt.telegram.rpc = lambda operation: operation()
         self.sdk = NS(play=AsyncMock(), record=AsyncMock(), get_participants=AsyncMock(return_value=[]), mute=AsyncMock(return_value=True),
                       unmute=AsyncMock(return_value=True), leave_call=AsyncMock(),
@@ -246,6 +245,27 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.rt.calls.worker)
         self.assertTrue(self.rt.calls.queue.empty())
 
+    async def test_active_call_chat_reads_channel_messages_but_ignores_other_calls(self):
+        calls = self.rt.calls
+        await calls.activate(-100, 'Group', 'group', 'listen')
+        calls.active['call_id'] = 700
+        active = types.InputGroupCall(700, 11)
+        message = types.GroupCallMessage(1, types.PeerChannel(10), None,
+                                         types.TextWithEntities('Привет из звонка', []))
+        await calls.on_call_chat(types.UpdateGroupCallMessage(types.InputGroupCall(701, 11), message))
+        self.assertEqual(calls.status()['chat_read'], 0)
+        await calls.on_call_chat(types.UpdateGroupCallMessage(active, message))
+        await calls.on_call_chat(types.UpdateGroupCallMessage(active, message))
+        self.assertEqual(calls.status()['chat_read'], 1)
+        self.assertEqual(calls.chat_context()[0]['text'], 'Привет из звонка')
+        self.assertNotIn('chat', calls.context_for(-100))
+        self.assertNotIn('chat', calls.context_for(OWNER))
+        self.rt.model.call_reply.assert_not_awaited()
+        await calls.on_call_chat(types.UpdateDeleteGroupCallMessages(active, [1]))
+        self.assertEqual(calls.status()['chat_read'], 0)
+        await calls.leave()
+        self.assertFalse(calls.chat_context())
+
     async def test_talk_uses_pcm_pacing_and_can_be_muted_mid_sentence(self):
         await self.rt.calls.activate(-123,'test','group','talk')
         self.rt.calls.enqueue(1,bytes(32000))
@@ -260,6 +280,20 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
         await self.rt.calls.mode('listen')
         self.assertFalse(await task)
         self.assertLess(self.sdk.send_frame.await_count,10)
+
+    async def test_audio_playback_does_not_burst_after_a_stalled_send(self):
+        await self.rt.calls.activate(-123, 'test', 'group', 'talk')
+        timestamps = []
+
+        async def stalled_once(*_):
+            timestamps.append(time.monotonic())
+            if len(timestamps) == 1:
+                await asyncio.sleep(.07)
+
+        self.sdk.send_frame.side_effect = stalled_once
+        self.assertTrue(await self.rt.calls.speak(bytes(1920 * 5)))
+        self.assertEqual(len(timestamps), 5)
+        self.assertTrue(all(b - a >= .012 for a, b in zip(timestamps, timestamps[1:])))
 
     async def test_outgoing_video_and_wrong_call_frames_ignored(self):
         await self.rt.calls.activate(-123,'test','group','listen')
@@ -334,7 +368,8 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
         with patch('pytgcalls.PyTgCalls.start', new=AsyncMock()):
             sdk = await self.rt.calls.start()
         self.assertIs(sdk.mtproto_client, client)
-        self.assertEqual(len(client.list_event_handlers()), 2)
+        self.assertEqual(len(client.list_event_handlers()), 3)
+        self.assertIn(self.rt.calls.on_call_chat, [handler for handler, _ in client.list_event_handlers()])
         await self.rt.calls.close()
         self.assertEqual([f for f, _ in client.list_event_handlers()], [callback])
         self.assertIsNone(self.rt.calls.sdk)
@@ -358,12 +393,15 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
         self.store.execute('INSERT INTO memories(contact_id,key,value,created) VALUES (?,?,?,?)',
                            (OWNER,'приватный факт','только владелец',time.time()))
         self.rt.model.completion = AsyncMock(return_value={'content':'Привет!','reasoning_content':'private'})
-        result = await self.rt.model.call_reply([{'role':'user','content':'Привет!'}])
+        result = await self.rt.model.call_reply([{'role':'user','content':'Привет!'}],
+                                               call_chat=[{'author': 10, 'text': 'Текст из окна звонка'}])
         self.assertEqual(result,'Привет!')
         args = self.rt.model.completion.call_args
         self.assertFalse(args.kwargs['with_tools'])
         self.assertFalse(args.kwargs['owner'])
         context = str(args.args[0])
+        self.assertIn('Текст из окна звонка', context)
+        self.assertLess(args.kwargs['max_seconds'], 45)
         self.assertNotIn('секрет владельца',context)
         self.assertNotIn('только владелец',context)
         self.assertNotIn('owner_settings',context)

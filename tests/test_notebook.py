@@ -208,6 +208,69 @@ class NotebookTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('people',notes)
         self.assertNotIn('threads',notes)
 
+    async def test_memory_ignores_old_requests_and_age_claims(self):
+        for number, (text, label) in enumerate([
+            ('Даша, найди картинку', 'Интересуется картинками'),
+            ('Мне 13 лет', 'Возраст 13 лет'),
+        ], 10):
+            source = self.db.message(10, 'user', text, number, sender_id=10)
+            self.payload['people'].append(self.entry(label, source, text) | {'person_id': 10})
+        await self.save()
+        self.assertEqual(len(self.notes.view(10)['people']), 1)
+        self.assertIn('Ты любишь джаз', self.notes.private_command(10, '/memory'))
+
+    async def test_history_json_never_becomes_a_chat_reply(self):
+        self.rt.model.completion.side_effect = [
+            {'tool_calls': [{'id': 'search', 'function': {
+                'name': 'search_history', 'arguments': '{"query":"джаз"}'}}]},
+            {'content': 'Вот история: [{"role":"user","text":"Сырой вывод"}]'},
+        ]
+        execute = AsyncMock(return_value=[{'text': 'Люблю джаз', 'created': 1}])
+        reply = await self.rt.model.run(10, execute)
+        self.assertEqual(reply, 'Я не смогла надёжно пересказать, где это было сказано.')
+        execute.assert_awaited_once()
+
+    async def test_private_commands_isolate_contacts_and_block_regeneration(self):
+        await self.save()
+        listing = self.notes.private_command(10, 'Что ты обо мне помнишь?')
+        self.assertIn('Ты любишь джаз.', listing)
+        self.assertNotRegex(listing, r'[a-f0-9]{12}')
+        self.assertIn('нет', self.notes.private_command(20, '/forget люблю джаз'))
+        self.assertIsNone(self.notes.private_command(CHAT, '/forget люблю джаз'))
+        self.assertIn('Удалила', self.notes.private_command(10, 'Забудь про джаз'))
+        self.db.message(10, 'user', 'Давай поговорим о другом', 5, sender_id=10)
+        await self.save()
+        self.assertNotIn('people', self.notes.view(10))
+        self.assertIn('summary', self.notes.view(10))
+        inputs = json.loads(self.rt.model.completion.call_args.args[0][-1]['content'])
+        self.assertNotIn(self.user, [row['id'] for row in inputs['messages']])
+        self.assertNotIn('Ты любишь джаз', self.notes.private_command(10, '/memory'))
+
+    async def test_private_memory_command_uses_telegram_without_model(self):
+        from types import SimpleNamespace
+        from telethon import types
+        self.db.remember(10, 'Музыка', 'Джаз')
+        event = SimpleNamespace(is_private=True, is_group=False, chat_id=10, raw_text='/memory', id=11,
+            message=SimpleNamespace(document=None, photo=None, fwd_from=None),
+            get_sender=AsyncMock(return_value=types.User(id=10, first_name='Друг')))
+        await self.rt.telegram.on_message(event)
+        listing = self.rt.telegram.send.call_args.args[1]
+        self.assertIn('джаз', listing.casefold())
+        self.assertNotRegex(listing, r'[a-f0-9]{12}')
+        event.raw_text = 'забудь про джаз'
+        event.id = 12
+        await self.rt.telegram.on_message(event)
+        self.assertFalse(self.db.context_memories(10))
+        self.rt.model.completion.assert_not_awaited()
+
+    async def test_malformed_thread_status_preserves_other_notes(self):
+        self.payload['threads'][0]['status'] = []
+        self.respond(self.payload)
+        await self.save()
+        notes = self.notes.view(10)
+        self.assertEqual(notes['summary'], self.payload['summary'])
+        self.assertNotIn('threads', notes)
+
     async def test_background_updates_are_batched_and_throttled(self):
         now=time.time()
         self.db.execute('DELETE FROM messages WHERE contact_id=10')
@@ -232,7 +295,6 @@ class NotebookTests(unittest.IsolatedAsyncioTestCase):
     async def test_initiative_uses_its_public_notebook(self):
         from datetime import datetime
         now=datetime.fromisoformat('2026-11-08T12:00:00+03:00').timestamp()
-        self.db.update_settings({'timezone':'Europe/Moscow'})
         with patch('app.group_initiative.time.time',return_value=now):
             self.rt.telegram.ready=Mock(return_value=True)
             self.db.execute('UPDATE contacts SET proactive=1 WHERE id=?',(CHAT,))

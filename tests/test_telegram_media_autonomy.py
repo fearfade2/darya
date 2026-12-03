@@ -75,13 +75,14 @@ class MediaTests(TelegramFixture):
         self.assertIsNone(self.media.capture(message(doc=photo),10))
         self.assertIsNone(self.media.capture(message(doc=video),10))
 
-    async def test_protected_messages_security_chat_and_blocked_users_are_not_collected(self):
+    async def test_media_collection_keeps_private_block_and_protected_message_rules(self):
         protected=message(doc=document());protected.noforwards=True
         self.assertIsNone(self.media.capture(protected,10))
         self.assertIsNone(self.media.capture(message(doc=document(),sender=777000),10))
         self.assertIsNone(self.media.capture(message(doc=document()),777000))
         self.store.execute("INSERT INTO contact_blocks VALUES (20,'blocked','insults',10,1,0,0)")
-        self.assertIsNone(self.media.capture(message(doc=document()),10))
+        self.assertIsNone(self.media.capture(message(doc=document(),sender=20),20))
+        self.assertEqual(self.media.capture(message(doc=document(),sender=20),GROUP)['asset_id'],'sticker:123')
 
     async def test_capture_respects_collection_and_media_switches(self):
         self.store.update_settings({'collect_telegram_media':False})

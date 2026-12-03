@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .settings import Settings, update_contact, validate_settings, validate_url
 from .runtime import Runtime, due_time
+from .ai import connection_origin
 from .security import create_session, password_hash, password_matches, session_hash, valid_session
 from .store import Store
 from .control import owner_request
@@ -166,7 +167,7 @@ async def status(request: Request):
                              has_credentials=bool(creds.get("telegram_api_id") and creds.get("telegram_api_hash")), api_id=creds.get("telegram_api_id", ""),
                              login=rt.telegram.login_info(), qr=rt.telegram.qr_info(),
                              session_guard=rt.telegram.session_guard.status()),
-                ai=dict(configured=bool(rt.model.key())), image_generation=rt.image_generator.status(), settings=db.settings(), counts=counts,
+                ai=rt.model.status(), image_generation=rt.image_generator.status(), settings=db.settings(), counts=counts,
                 busy=list(rt.busy), flood_until=rt.flood_until, group_admin_busy=rt.group_admin.busy,
                 calls=rt.calls.status() | {"available": rt.calls.sdk is not None},
                 telegram_autonomy={'enabled':db.settings()['telegram_autonomy_enabled'],
@@ -464,7 +465,7 @@ async def telegram_media_preview(asset_id: str,request: Request):
 @app.patch("/api/settings", dependencies=[Depends(auth)])
 async def settings(data: Settings, request: Request):
     values = data.model_dump(exclude_none=True)
-    if values.get("enabled") and (not runtime(request).telegram.ready() or not runtime(request).model.key()):
+    if values.get("enabled") and (not runtime(request).telegram.ready() or not runtime(request).model.status()['configured']):
         raise ValueError("Сначала подключите Telegram и модель")
     validate_settings(store(request).settings(), values)
     store(request).update_settings(values)
@@ -491,6 +492,17 @@ async def join_call(data: CallJoin, request: Request):
         data.target, data.mode or store(request).settings()['call_mode'], guard)
 
 
+class ImageGenerationFallback(Input):
+    id: str = Field(default='', max_length=64, pattern=r'^[A-Za-z0-9_-]*$')
+    name: str = Field(default='', max_length=80)
+    enabled: bool = True
+    base_url: str = Field(min_length=1, max_length=250)
+    model: str = Field(min_length=1, max_length=200)
+    api_mode: Literal['images', 'chat'] = 'images'
+    key: str = Field(default='', max_length=1000)
+    clear_key: bool = False
+
+
 class ImageGenerationConfig(Input):
     enabled: bool = True
     base_url: str = Field(default='', max_length=250)
@@ -498,6 +510,8 @@ class ImageGenerationConfig(Input):
     api_mode: Literal['images', 'chat'] = 'images'
     key: str = Field(default='', max_length=1000)
     clear_key: bool = False
+    fallback_enabled: bool | None = None
+    fallbacks: list[ImageGenerationFallback] | None = Field(default=None, max_length=3)
 
 
 class ImageGenerationProbe(Input):
@@ -505,6 +519,7 @@ class ImageGenerationProbe(Input):
     model: str | None = Field(default=None, max_length=200)
     api_mode: Literal['images', 'chat'] | None = None
     key: str = Field(default='', max_length=1000)
+    fallback_id: str | None = Field(default=None, max_length=64)
 
 
 def image_generation_values(data):
@@ -527,13 +542,48 @@ async def configure_image_generation(data: ImageGenerationConfig, request: Reque
     from .image_generation import origin
     effective_url = data.base_url.strip() or db.settings()['ai_base_url']
     validate_url(effective_url)
+    secret_updates, setting_updates = {}, {}
     if data.key.strip() or data.clear_key:
-        db.update_secrets({'image_generation_key': data.key.strip(),
-                           'image_generation_key_origin': list(origin(effective_url)) if data.key.strip() else None})
-    db.update_settings({'image_generation_enabled': data.enabled,
-                        'image_generation_base_url': data.base_url.strip().rstrip('/'),
-                        'image_generation_model': data.model.strip(),
-                        'image_generation_api_mode': data.api_mode})
+        secret_updates.update({'image_generation_key': data.key.strip(),
+                               'image_generation_key_origin': list(origin(effective_url)) if data.key.strip() else None})
+    if data.fallback_enabled is not None:
+        setting_updates['image_generation_fallback_enabled'] = data.fallback_enabled
+    if data.fallbacks is not None:
+        existing = {row['id'] for row in db.settings()['image_generation_fallbacks']}
+        saved_keys = db.secrets().get('image_generation_fallback_keys', {})
+        rows, keys, seen = [], {}, set()
+        for fallback in data.fallbacks:
+            validate_url(fallback.base_url.strip())
+            if not fallback.model.strip():
+                raise ValueError('Впишите модель для каждого резервного API')
+            if any(char in fallback.key for char in '\r\n'):
+                raise ValueError('Ключ не должен содержать переносы строки')
+            if fallback.clear_key and fallback.key.strip():
+                raise ValueError('Выберите новый ключ или удаление ключа резервного API')
+            if fallback.id and fallback.id not in existing:
+                raise ValueError('Резервный API не найден. Добавьте новое подключение')
+            id = fallback.id or secrets.token_hex(12)
+            if id in seen:
+                raise ValueError('Резервный API указан дважды')
+            seen.add(id)
+            row = fallback.model_dump(exclude={'key', 'clear_key'})
+            row.update(id=id, name=fallback.name.strip(), base_url=fallback.base_url.strip().rstrip('/'),
+                       model=fallback.model.strip())
+            bound = list(origin(row['base_url']))
+            if fallback.key.strip():
+                keys[id] = {'key': fallback.key.strip(), 'origin': bound}
+            elif not fallback.clear_key and saved_keys.get(id, {}).get('origin') == bound:
+                keys[id] = saved_keys[id]
+            rows.append(row)
+        secret_updates['image_generation_fallback_keys'] = keys
+        setting_updates['image_generation_fallbacks'] = rows
+    setting_updates.update({'image_generation_enabled': data.enabled,
+                            'image_generation_base_url': data.base_url.strip().rstrip('/'),
+                            'image_generation_model': data.model.strip(),
+                            'image_generation_api_mode': data.api_mode})
+    if secret_updates:
+        db.update_secrets(secret_updates)
+    db.update_settings(setting_updates)
     return {'ok': True, **runtime(request).image_generator.status()}
 
 
@@ -582,47 +632,127 @@ async def image_generation_test_result(run_id: str, request: Request):
     return {key:value for key,value in row.items() if key not in {'session','created'}}
 
 
+class AIFallback(Input):
+    id: str = Field(default='', max_length=64)
+    name: str = Field(default='', max_length=60)
+    enabled: bool = True
+    base_url: str = Field(max_length=250)
+    model: str = Field(min_length=1, max_length=100)
+    key: str = Field(default='', max_length=1000)
+    clear_key: bool = False
+
+
 class AISettings(Input):
     base_url: str = Field(max_length=250)
     model: str = Field(min_length=1, max_length=100)
     key: str = Field(default="", max_length=1000)
+    clear_key: bool = False
+    fallback_enabled: bool | None = None
+    fallbacks: list[AIFallback] | None = Field(default=None, max_length=4)
 
 
-class AIProbe(AISettings):
+class AIProbe(Input):
     base_url: str | None = Field(default=None, max_length=250)
     model: str | None = Field(default=None, min_length=1, max_length=100)
+    key: str = Field(default='', max_length=1000)
+    fallback_id: str | None = Field(default=None, max_length=64)
 
 
 @app.post("/api/ai/config", dependencies=[Depends(auth)])
 async def configure_ai(data: AISettings, request: Request):
-    validate_url(data.base_url)
+    base_url = data.base_url.strip().rstrip('/')
+    validate_url(base_url)
+    if not data.model.strip():
+        raise ValueError('Впишите имя модели для переписок')
     if any(c in data.key for c in "\r\n"):
         raise ValueError("Ключ не должен содержать переносы строки")
-    store(request).update_settings(dict(ai_base_url=data.base_url.rstrip("/"), ai_model=data.model))
+    if data.clear_key and data.key.strip():
+        raise ValueError('Выберите удаление сохранённого ключа или ввод нового')
+    db = store(request)
+    saved = db.settings()
+    credentials = db.secrets()
+    setting_updates = dict(ai_base_url=base_url, ai_model=data.model.strip())
+    secret_updates = {}
     if data.key.strip():
-        store(request).update_secrets({"ai_key": data.key.strip(), "ai_key_host": urlsplit(data.base_url).hostname})
+        secret_updates.update(ai_key=data.key.strip(), ai_key_host=urlsplit(base_url).hostname,
+                              ai_key_origin=list(connection_origin(base_url)))
+    elif data.clear_key:
+        secret_updates.update(ai_key='', ai_key_host='', ai_key_origin=[])
+    elif credentials.get('ai_key') and 'ai_key_origin' not in credentials:
+        secret_updates['ai_key_origin'] = list(connection_origin(saved['ai_base_url']))
+    if data.fallback_enabled is not None:
+        setting_updates['ai_fallback_enabled'] = data.fallback_enabled
+    if data.fallbacks is not None:
+        existing = {row['id'] for row in saved['ai_fallbacks']}
+        saved_keys = credentials.get('ai_fallback_keys', {})
+        rows, keys = [], {}
+        for fallback in data.fallbacks:
+            address = fallback.base_url.strip().rstrip('/')
+            validate_url(address)
+            if not fallback.model.strip():
+                raise ValueError('Впишите модель резервного API')
+            if any(char in fallback.key for char in '\r\n'):
+                raise ValueError('Ключ не должен содержать переносы строки')
+            if fallback.clear_key and fallback.key.strip():
+                raise ValueError('Выберите удаление сохранённого ключа или ввод нового')
+            if fallback.id and fallback.id not in existing:
+                raise ValueError('Резервный API не найден. Добавьте новое подключение')
+            id = fallback.id or secrets.token_hex(12)
+            if any(row['id'] == id for row in rows):
+                raise ValueError('Одно подключение не может занимать два места в списке резервов')
+            row = fallback.model_dump(exclude={'key', 'clear_key'})
+            row.update(id=id, name=fallback.name.strip(), base_url=address, model=fallback.model.strip())
+            rows.append(row)
+            origin = list(connection_origin(address))
+            if fallback.key.strip():
+                keys[id] = {'key': fallback.key.strip(), 'origin': origin}
+            elif not fallback.clear_key and saved_keys.get(id, {}).get('origin') == origin:
+                keys[id] = saved_keys[id]
+        setting_updates['ai_fallbacks'] = rows
+        secret_updates['ai_fallback_keys'] = keys
+    if secret_updates:
+        db.update_secrets(secret_updates)
+    db.update_settings(setting_updates)
     return {"ok": True}
+
+
+def ai_probe_values(data, request):
+    saved = store(request).settings()
+    source = {'base_url': saved['ai_base_url'], 'model': saved['ai_model']}
+    if data.fallback_id:
+        source = next((row for row in saved['ai_fallbacks'] if row['id'] == data.fallback_id), None)
+        if source is None:
+            raise ValueError('Резервный API не найден. Добавьте новое подключение')
+    values = {'base_url': (data.base_url or source['base_url']).strip().rstrip('/'),
+              'model': data.model or source['model'], 'key': data.key}
+    if data.fallback_id:
+        values['fallback_id'] = data.fallback_id
+    validate_url(values['base_url'])
+    if any(c in data.key for c in '\r\n'):
+        raise ValueError('Ключ не должен содержать переносы строки')
+    return values
 
 
 @app.post("/api/ai/test", dependencies=[Depends(auth)])
 async def test_ai(request: Request, data: AIProbe):
-    saved = store(request).settings()
-    values = {"base_url": data.base_url or saved["ai_base_url"], "model": data.model or saved["ai_model"], "key": data.key}
-    validate_url(values["base_url"])
-    if any(c in data.key for c in "\r\n"):
-        raise ValueError("Ключ не должен содержать переносы строки")
+    values = ai_probe_values(data, request)
     answer = await runtime(request).model.completion([{"role": "user", "content": "Ответь одним словом: готова"}],
                 with_tools=False, overrides=values)
-    return {"ok": True, "answer": str(answer.get("content") or "")[:300]}
+    if not isinstance(answer.get('content'), str) or not answer['content'].strip():
+        raise ValueError('API вернул пустой ответ. Проверьте доступность модели')
+    return {"ok": True, "answer": answer['content'][:300]}
+
+
+@app.post('/api/ai/chat-test', dependencies=[Depends(auth)])
+async def test_chat(request: Request):
+    model = runtime(request).model
+    answer = await model.completion([{'role': 'user', 'content': 'Ответь одним словом: готова'}], with_tools=False)
+    return {'ok': True, 'answer': str(answer.get('content') or '')[:300], 'ai': model.status()}
 
 
 @app.post("/api/ai/models", dependencies=[Depends(auth)])
 async def discover_models(data: AIProbe, request: Request):
-    saved = store(request).settings()
-    values = {"base_url": data.base_url or saved["ai_base_url"], "model": data.model or saved["ai_model"], "key": data.key}
-    validate_url(values["base_url"])
-    if any(c in data.key for c in "\r\n"):
-        raise ValueError("Ключ не должен содержать переносы строки")
+    values = ai_probe_values(data, request)
     models = await runtime(request).model.discover(values)
     selected = values["model"] if values["model"] in models else next((name for name in ["claude-haiku-4-5","claude-sonnet-4-6"] if name in models),models[0])
     return {"models": models, "selected": selected}
@@ -1078,6 +1208,11 @@ async def delete_media(filename: str, request: Request):
 async def cancel(task_id: int, request: Request):
     store(request).execute("UPDATE tasks SET status='cancelled' WHERE id=? AND status='pending'", (task_id,))
     return {"ok": True}
+
+
+@app.get("/api/telegram/direct-requests", dependencies=[Depends(auth)])
+async def direct_requests(request: Request):
+    return store(request).rows("SELECT chat_id,message_id,received,updated,stage,fallback,queue_ms,model_ms,reserve_ms,telegram_ms FROM direct_requests ORDER BY updated DESC,rowid DESC LIMIT 100")
 
 
 @app.get("/api/events", dependencies=[Depends(auth)])

@@ -7,10 +7,12 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from telethon import functions, types
+
 from app.runtime import Runtime
 from app.store import Store
 
-OWNER = 1000000001
+OWNER = 8755983295
 
 
 class CustomSettingsTests(unittest.IsolatedAsyncioTestCase):
@@ -19,7 +21,7 @@ class CustomSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(Path(self.tmp.name))
         self.store.upsert_contact(OWNER, 'Владелец')
         self.store.upsert_contact(10, 'Другой')
-        self.store.update_settings({'owner_id': OWNER, 'enabled': True, 'natural_enabled': False, 'min_interval': 0, 'reply_idle_seconds':0})
+        self.store.update_settings({'enabled': True, 'natural_enabled': False, 'min_interval': 0, 'reply_idle_seconds':0})
         self.rt = Runtime(self.store)
         self.rt.telegram.ready = lambda: True
         self.rt.telegram.client = AsyncMock()
@@ -184,7 +186,14 @@ class CustomSettingsTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 exits.append(True)
         self.rt.telegram.client.action=Mock(side_effect=lambda *args: typing())
-        self.rt.telegram.client.send_message=AsyncMock(return_value=SimpleNamespace(id=100))
+        self.rt.telegram.client.get_input_entity.return_value=types.InputPeerUser(10,123)
+        sent=[]
+        async def request(value):
+            if isinstance(value,functions.messages.SendMessageRequest):
+                sent.append(value)
+                return types.UpdateShortSentMessage(100,1,1,None,out=True)
+            return True
+        self.rt.telegram.client.side_effect=request
         self.rt.model.run=AsyncMock(side_effect=['Устаревший ответ','Новый ответ'])
         self.rt.telegram.read=AsyncMock()
         sleeps=0
@@ -199,8 +208,8 @@ class CustomSettingsTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(started.wait(),1)
             self.rt.receive(10,'Нет, другая тема',12,sender_id=10)
             await asyncio.gather(*list(self.rt.work),return_exceptions=True)
-        self.rt.telegram.client.send_message.assert_awaited_once()
-        self.assertEqual(self.rt.telegram.client.send_message.call_args.args[1],'Новый ответ')
+        self.assertEqual(len(sent),1)
+        self.assertEqual(sent[0].message,'Новый ответ')
         self.assertEqual(len(exits),2)
 
     async def test_new_message_during_wire_send_does_not_cancel_or_duplicate_delivery(self):

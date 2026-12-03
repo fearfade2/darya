@@ -6,14 +6,16 @@ import time
 from collections import deque
 from importlib.metadata import version
 
-from telethon import TelegramClient, functions, types, utils
+from telethon import TelegramClient, events, functions, types, utils
 
 from .groups import Groups, target
+from .privacy import redact_locations
 from .voice import CallUnavailable, Utterance, VoiceEngine
 
 
 CONFERENCE_CHAIN_TIMEOUT = 10
 CONFERENCE_CONNECT_TIMEOUT = 40
+CALL_TURN_MAX_AGE = 12
 
 
 async def conference_last_block(adapter, invitation, call_id):
@@ -96,6 +98,7 @@ class Calls:
         self.queue = asyncio.Queue(maxsize=3)
         self.worker = None
         self.monitor = None
+        self.voice_warmup = None
         self.interrupt = asyncio.Event()
         self.error = ''
         self.spoken = 0
@@ -107,6 +110,7 @@ class Calls:
         self.initiative_attempts = 0
         self.initiating = False
         self.own_replies = deque(maxlen=4)
+        self.call_chat = deque(maxlen=12)
 
     async def start(self):
         async with self.start_lock:
@@ -129,6 +133,7 @@ class Calls:
             raise CallUnavailable('Звонки требуют подключённый клиент Telethon')
         before = {callback for callback, _ in client.list_event_handlers()}
         sdk = PyTgCalls(client, workers=2)
+        client.add_event_handler(self.on_call_chat, events.Raw(types=(types.UpdateGroupCallMessage, types.UpdateDeleteGroupCallMessages)))
         self.sdk_handlers = [callback for callback, _ in client.list_event_handlers() if callback not in before]
         self.sdk, self.client = sdk, client
         sdk.on_update()(self.on_update)
@@ -267,6 +272,7 @@ class Calls:
         self.initiative_attempts = 0
         self.initiating = False
         self.own_replies.clear()
+        self.call_chat.clear()
         self.history.clear()
         self.speakers.clear()
         self.interrupt.clear()
@@ -277,6 +283,17 @@ class Calls:
                             if kind == 'conference' else await self.sdk.get_participants(chat_id))
             own = next((participant for participant in (participants or []) if participant.user_id == self.telegram.account_id), None)
             self.active['admin_muted'] = bool(own and own.muted_by_admin)
+        if kind == 'group' and self.client is not None:
+            try:
+                adapter = self.sdk._app._bind_client
+                async with asyncio.timeout(3):
+                    call = await adapter.get_input_call(chat_id)
+                if isinstance(call, types.InputGroupCall):
+                    self.active['call_id'] = call.id
+            except Exception as error:
+                self.store.event('Чат звонка: ' + type(error).__name__, 'error')
+        if mode == 'talk' and self.client is not None:
+            self.voice_warmup = asyncio.create_task(self.warmup_voice())
         self.worker = asyncio.create_task(self.process())
         self.monitor = asyncio.create_task(self.watch())
 
@@ -290,6 +307,8 @@ class Calls:
             self.last_activity = time.monotonic()
             self.last_voice_end = self.last_activity
             self.next_initiative = self.last_activity + 3
+            if self.client is not None and (not self.voice_warmup or self.voice_warmup.done()):
+                self.voice_warmup = asyncio.create_task(self.warmup_voice())
         self.interrupt.set()
         await self.sdk.mute(self.active['chat_id'])
         return self.status()
@@ -301,7 +320,8 @@ class Calls:
                 'speaking': bool(active and active['speaking']),
                 'admin_muted': bool(active and active['admin_muted']),
                 'duration_seconds': round(time.monotonic() - active['started']) if active else 0,
-                'heard': self.heard, 'spoken': self.spoken, 'error': self.error,
+                'heard': self.heard, 'spoken': self.spoken, 'chat_read': len(self.call_chat),
+                'chat_available': bool(active and active.get('call_id')), 'error': self.error,
                 'pending_callers': [key for key, sent in self.pending.items() if sent + 90 > time.monotonic()]}
 
     def context_for(self, contact_id):
@@ -311,6 +331,35 @@ class Calls:
             return {'connected_here': False}
         return {'connected_here': True, **{key: self.status()[key] for key in
                 ['name', 'kind', 'mode', 'speaking', 'admin_muted']}}
+
+    def chat_context(self):
+        return [{'author': author, 'text': text} for _, author, text in self.call_chat]
+
+    async def on_call_chat(self, update):
+        active = self.active
+        if not active or not isinstance(update.call, types.InputGroupCall) or update.call.id != active.get('call_id'):
+            return
+        if isinstance(update, types.UpdateDeleteGroupCallMessages):
+            deleted = set(update.messages)
+            keep = [entry for entry in self.call_chat if entry[0] not in deleted]
+            self.call_chat.clear()
+            self.call_chat.extend(keep)
+            return
+        message = update.message
+        author = utils.get_peer_id(message.from_id)
+        if (author == self.telegram.account_id or (author > 0 and self.store.user_blocked(author))
+                or any(item[0] == message.id for item in self.call_chat)):
+            return
+        text = redact_locations(message.message.text.strip())[:600]
+        if text:
+            self.call_chat.append((message.id, author, text))
+            self.last_activity = time.monotonic()
+
+    async def warmup_voice(self):
+        try:
+            await self.voice.prepare_synthesis()
+        except Exception as error:
+            self.store.event('Подготовка синтеза в звонке: ' + type(error).__name__, 'error')
 
     async def say(self, text, guard, volume=None, chat_id=None):
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 1000:
@@ -397,7 +446,7 @@ class Calls:
         self.last_activity = time.monotonic()
         if self.queue.full():
             self.queue.get_nowait()
-        self.queue.put_nowait((speaker, pcm))
+        self.queue.put_nowait((speaker, pcm, self.last_activity))
 
     async def watch(self):
         while self.active:
@@ -432,11 +481,13 @@ class Calls:
                     await self.initiate()
                     continue
                 try:
-                    speaker, pcm = await asyncio.wait_for(self.queue.get(), timeout=0.5)
+                    speaker, pcm, received = await asyncio.wait_for(self.queue.get(), timeout=0.5)
                 except TimeoutError:
                     await self.initiate()
                     continue
                 active = self.active
+                if time.monotonic() - received > CALL_TURN_MAX_AGE:
+                    continue
                 text = await self.voice.transcribe(pcm, self.store.settings()['call_language'])
                 if not text or self.active is not active:
                     continue
@@ -454,7 +505,8 @@ class Calls:
                          for alias in settings['group_aliases'].split(',') if alias.strip()):
                     continue
                 self.interrupt.clear()
-                result = await self.runtime.model.call_reply(list(history))
+                chat = self.chat_context()
+                result = await self.runtime.model.call_reply(list(history), **({'call_chat': chat} if chat else {}))
                 if self.active is not active or active['mode'] != 'talk' or active['admin_muted']:
                     continue
                 self.voice.speaker = settings['voice_speaker']
@@ -495,8 +547,10 @@ class Calls:
         self.interrupt.clear()
         self.initiating = True
         try:
+            chat = self.chat_context()
             result = await self.runtime.model.call_reply(
-                list(self.own_replies), initiative='greeting' if self.spoken == 0 else 'pause')
+                list(self.own_replies), initiative='greeting' if self.spoken == 0 else 'pause',
+                **({'call_chat': chat} if chat else {}))
             if not self.can_initiate_speech(active):
                 return
             self.voice.speaker = settings['voice_speaker']
@@ -534,15 +588,20 @@ class Calls:
         active['speaking'] = True
         try:
             await self.sdk.unmute(active['chat_id'])
-            started = time.monotonic()
+            next_frame = time.monotonic()
             # 20 ms packets, paced to prevent flooding the native microphone.
             for offset in range(0, len(audio), 1920):
                 if self.initiating and not self.store.settings()['call_initiative_enabled']:
                     return False
                 if self.active is not active or not self.store.settings()['calls_enabled'] or active['mode'] != 'talk' or active['admin_muted'] or self.interrupt.is_set():
                     return False
+                sent_at = time.monotonic()
                 await self.sdk.send_frame(active['chat_id'], Device.MICROPHONE, audio[offset:offset + 1920].ljust(1920, b'\0'))
-                await asyncio.sleep(max(0, started + (offset / 96000) + 0.02 - time.monotonic()))
+                next_frame = max(next_frame + 0.02, sent_at + 0.015)
+                now = time.monotonic()
+                if now > next_frame:
+                    next_frame = now + 0.015
+                await asyncio.sleep(next_frame - now)
             return True
         finally:
             active['speaking'] = False
@@ -566,8 +625,8 @@ class Calls:
         async with self.lock:
             active, self.active = self.active, None
             self.interrupt.set()
-            tasks = [task for task in (self.worker, self.monitor) if task and task is not asyncio.current_task()]
-            self.worker = self.monitor = None
+            tasks = [task for task in (self.worker, self.monitor, self.voice_warmup) if task and task is not asyncio.current_task()]
+            self.worker = self.monitor = self.voice_warmup = None
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -581,6 +640,7 @@ class Calls:
             finally:
                 self.history.clear()
                 self.own_replies.clear()
+                self.call_chat.clear()
                 self.speakers.clear()
                 while not self.queue.empty():
                     self.queue.get_nowait()

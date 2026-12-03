@@ -516,12 +516,12 @@ class TelegramPublicationTests(TelegramFixture):
         self.source.left=True
         original=self.client.get_entity.side_effect
         async def entity(value):
-            if value=='source_examples_chat':return self.source
+            if value=='no_agi_chat':return self.source
             return await original(value)
         self.client.get_entity.side_effect=entity
         self.rt.model.plan_owner=AsyncMock(return_value=[])
         self.rt.model.run=AsyncMock(return_value='Не могу')
-        text='вступи в https://t.me/source_examples_chat и мониторь и публикуй в нужные темы'
+        text='вступи в https://t.me/no_agi_chat и мониторь и публикуй в нужные темы'
         self.store.message(OWNER,'user',text,203,sender_id=OWNER)
         await self.rt.reply(OWNER,telegram_id=203)
         self.rt.model.plan_owner.assert_not_awaited()
@@ -544,12 +544,12 @@ class TelegramPublicationTests(TelegramFixture):
         self.source.left=True
         original=self.client.get_entity.side_effect
         async def entity(value):
-            if value=='api_examples_ru':return self.source
+            if value=='free_ai_api_ru':return self.source
             return await original(value)
         self.client.get_entity.side_effect=entity
         self.rt.model.plan_owner=AsyncMock(side_effect=AssertionError('Explicit monitor should bypass planner'))
         self.rt.model.run=AsyncMock(side_effect=AssertionError('Explicit monitor should bypass conversation'))
-        text='https://t.me/api_examples_ru вступи мониторь и публикуй'
+        text='https://t.me/free_ai_api_ru вступи мониторь и публикуй'
         self.store.message(OWNER,'user',text,209,sender_id=OWNER)
         await self.rt.reply(OWNER,telegram_id=209)
         self.rt.model.plan_owner.assert_not_awaited()
@@ -564,17 +564,17 @@ class TelegramPublicationTests(TelegramFixture):
         self.client.send_file.assert_not_awaited()
 
     async def test_link_first_monitor_is_an_explicit_command_and_keeps_destination(self):
-        for text in ['https://t.me/api_examples_ru вступи мониторь и публикуй',
-                     'Даша, https://t.me/api_examples_ru подпишись и мониторь и публикуй',
-                     'вступи в https://t.me/api_examples_ru мониторь и публикуй']:
+        for text in ['https://t.me/free_ai_api_ru вступи мониторь и публикуй',
+                     'Даша, https://t.me/free_ai_api_ru подпишись и мониторь и публикуй',
+                     'вступи в https://t.me/free_ai_api_ru мониторь и публикуй']:
             with self.subTest(text=text):
                 self.assertEqual(parse_monitor_command(text),
-                                 {'action':'monitor_source','target':'https://t.me/api_examples_ru','join':True})
-        text='https://t.me/api_examples_ru вступи мониторь и публикуй в @group_test по темам'
+                                 {'action':'monitor_source','target':'https://t.me/free_ai_api_ru','join':True})
+        text='https://t.me/free_ai_api_ru вступи мониторь и публикуй в @group_test по темам'
         self.assertEqual(parse_monitor_command(text)['destination'],'@group_test')
-        for text in ['он сказал https://t.me/api_examples_ru вступи мониторь и публикуй',
-                     'https://t.me/api_examples_ru вступи и расскажи о канале',
-                     'https://t.me/api_examples_ru вступи мониторь и ничего не публикуй']:
+        for text in ['он сказал https://t.me/free_ai_api_ru вступи мониторь и публикуй',
+                     'https://t.me/free_ai_api_ru вступи и расскажи о канале',
+                     'https://t.me/free_ai_api_ru вступи мониторь и ничего не публикуй']:
             self.assertIsNone(parse_monitor_command(text))
 
     async def test_monitor_then_ping_binds_action_to_original_owner_message(self):

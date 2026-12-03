@@ -21,6 +21,29 @@ MEDIA_TOOLS = frozenset({'find_stickers', 'find_gifs', 'find_photos', 'send_stic
                         'media_collection', 'save_telegram_media','inspect_telegram_media','learn_sticker_pack'})
 
 
+def audio_metadata(document):
+    attributes = getattr(document, 'attributes', None) or ()
+    audio = next((attr for attr in attributes if isinstance(attr, types.DocumentAttributeAudio)), None)
+    if (audio and audio.voice) or (not audio and not (getattr(document, 'mime_type', '') or '').startswith('audio/')):
+        return None
+    filename = next((attr.file_name for attr in attributes if isinstance(attr, types.DocumentAttributeFilename)), '')
+    title = getattr(audio, 'title', None)
+    artist = getattr(audio, 'performer', None)
+    duration = getattr(audio, 'duration', None)
+    return {'title': redact_locations(' '.join((title or '').split()))[:120],
+            'performer': redact_locations(' '.join((artist or '').split()))[:120],
+            'filename': redact_locations(' '.join(filename.split()))[:120] if not (title or '').strip() else '',
+            'duration_seconds': duration if type(duration) is int and duration >= 0 else None}
+
+
+def audio_attachment(message):
+    metadata = audio_metadata(getattr(message, 'document', None))
+    if metadata is None:
+        return ''
+    details = {key: value for key, value in metadata.items() if value}
+    return '[Аудиофайл ' + json.dumps(details, ensure_ascii=False) + ']' if details else '[Аудиофайл]'
+
+
 def parse_media_command(text):
     """Only standalone requests; longer conversational intentions use the planner."""
     text = text.strip().rstrip('.!? ')
@@ -100,6 +123,9 @@ class TelegramMedia:
         self.runtime, self.store, self.telegram = runtime, runtime.store, runtime.telegram
         self.inline = {}
         self.search_lock = asyncio.Lock()
+        self.inspection_task = None
+        self.next_inspection = 0
+        self.inspection_retry = {}
 
     @staticmethod
     def kind(document):
@@ -125,6 +151,10 @@ class TelegramMedia:
         if kind not in {'sticker', 'gif'}:
             return None
         sticker = next((a for a in document.attributes if isinstance(a, types.DocumentAttributeSticker)), None)
+        if not pack and sticker:
+            sticker_set = sticker.stickerset
+            pack = getattr(sticker_set, 'short_name', '') or (
+                'set:' + str(sticker_set.id) if isinstance(sticker_set, types.InputStickerSetID) else '')
         label = redact_locations(label or (sticker.alt if sticker else '') or ('Анимация' if kind == 'gif' else 'Стикер'))[:180]
         asset_id = f'{kind}:{document.id}'
         encoded = base64.b64encode(bytes(document)).decode()
@@ -145,7 +175,7 @@ class TelegramMedia:
         if security_message(message) or getattr(message, 'noforwards', False):
             return None
         sender_id = getattr(message, 'sender_id', None)
-        if sender_id and self.store.user_blocked(sender_id):
+        if self.store.dialog_blocked(chat_id):
             return None
         document = getattr(message, 'document', None)
         kind = self.kind(document)
@@ -153,21 +183,45 @@ class TelegramMedia:
             return None
         try:
             self.enabled(kind)
-            return self.cache(document, source_chat=chat_id, source_message=getattr(message, 'id', 0) or 0)
+            outgoing = bool(getattr(message, 'out', False) or sender_id == self.telegram.account_id)
+            item = self.cache(document, source_chat=0 if outgoing else chat_id,
+                              source_message=0 if outgoing else getattr(message, 'id', 0) or 0)
+            message_id = getattr(message, 'id', 0)
+            if item and outgoing and type(message_id) is int and message_id > 0:
+                date = getattr(message, 'date', None)
+                self.store.execute('INSERT OR IGNORE INTO telegram_media_deliveries VALUES (?,?,?,?)',
+                                   (chat_id, message_id, item['asset_id'], date.timestamp() if date else time.time()))
+            return item
         except (ValueError, TypeError):
             return None
 
+    def varied_stickers(self, items, chat_id=None):
+        usage = {row['asset_id']: (row['last_sent'], row['sent_count']) for row in self.store.rows(
+            'SELECT asset_id,MAX(created) AS last_sent,COUNT(*) AS sent_count '
+            'FROM telegram_media_deliveries WHERE created>=? GROUP BY asset_id', (time.time()-90*86400,))}
+        if chat_id is not None:
+            recent = {row['asset_id'] for row in self.store.rows(
+                'SELECT asset_id FROM telegram_media_deliveries WHERE contact_id=? '
+                'ORDER BY created DESC LIMIT 8', (chat_id,))}
+            fresh = [row for row in items if row['asset_id'] not in recent]
+            if fresh:
+                items = fresh
+        return sorted(items, key=lambda row: usage.get(row['asset_id'], (0, 0)))
+
     def collection(self, query='', kind='all', limit=20):
-        rows = self.store.rows('SELECT asset_id,kind,label,pack,description FROM telegram_media_assets ORDER BY updated DESC LIMIT 500')
+        rows = self.store.rows('SELECT asset_id,kind,label,pack,description FROM telegram_media_assets ORDER BY updated DESC LIMIT 2000')
         if kind != 'all':
             rows = [r for r in rows if r['kind'] == kind]
+        if kind == 'sticker':
+            rows = self.varied_stickers(rows)
         terms = query.casefold().split()
         matched = [r for r in rows if not terms or all(t in (r['label']+' '+r['pack']+' '+r['description']).casefold() for t in terms)]
         return matched[:limit] or rows[:limit]
 
     def conversation_offer(self, chat_id):
         """A diverse cached menu for the same completion that writes the reply."""
-        if not self.store.settings()['stickers_enabled']:
+        settings = self.store.settings()
+        if not (settings['stickers_enabled'] or settings['gifs_enabled']):
             return []
         sent = self.store.rows("SELECT kind,text,created FROM messages WHERE contact_id=? AND role='assistant' "
                                "ORDER BY id DESC LIMIT 80", (chat_id,))
@@ -184,33 +238,50 @@ class TelegramMedia:
         moods = ('😂🤣😄😁😆😹', '🥰😍😘❤💕', '😳☺😊', '🫂🤗🥺🥹', '🥳🎉👏',
                  '👍👌', '👋', '🤔🤨', '😮😲🤯', '😭😢', '🙃😏😉', '😎😺😇')
         rows = self.store.rows("SELECT asset_id,kind,label,pack,description FROM telegram_media_assets "
-                               "WHERE kind='sticker' ORDER BY updated DESC LIMIT 500")
+                               "WHERE kind='sticker' ORDER BY (source_message>0) DESC,updated DESC LIMIT 2000")
+        if not settings['stickers_enabled']:
+            rows = []
         rows = [row for row in rows if row['label'] and row['label'].replace('\ufe0f','') not in recent_labels]
-        offered, labels = [], set()
+        rows = self.varied_stickers(rows, chat_id)
+        offered, labels, packs = [], {}, set()
         for mood in moods:
-            item = next((row for row in rows if row['label'].replace('\ufe0f','') in mood), None)
+            matching = [row for row in rows if row['label'].replace('\ufe0f','') in mood]
+            item = next((row for row in matching if not row['pack'] or row['pack'] not in packs), None)
+            item = item or next(iter(matching), None)
             if item:
                 offered.append(item)
-                labels.add(item['label'].replace('\ufe0f',''))
+                label = item['label'].replace('\ufe0f','')
+                labels[label] = labels.get(label, 0) + 1
+                if item['pack']:
+                    packs.add(item['pack'])
+        known_moods = ''.join(moods)
+        chosen = {row['asset_id'] for row in offered}
         for row in rows:
-            if len(offered) >= 12:
+            if len(offered) >= 18:
                 break
-            if row['description'] and row['label'].replace('\ufe0f','') not in labels:
+            label = row['label'].replace('\ufe0f','')
+            if (row['asset_id'] not in chosen and labels.get(label, 0) < 2
+                    and (row['description'] or label in known_moods)):
                 offered.append(row)
-                labels.add(row['label'].replace('\ufe0f',''))
+                labels[label] = labels.get(label, 0) + 1
+                chosen.add(row['asset_id'])
+        if settings['gifs_enabled']:
+            gifs = self.store.rows("SELECT asset_id,kind,label,pack,description FROM telegram_media_assets "
+                                   "WHERE kind='gif' AND description!='' ORDER BY updated DESC LIMIT 50")
+            offered.extend(self.varied_stickers(gifs, chat_id)[:6])
         return offered
 
-    def queue_conversation_sticker(self, chat_id, asset_id):
+    def queue_conversation_media(self, chat_id, asset_id):
         state = self.runtime.reply_states.get(chat_id)
         if (not state or state.get('superseded') or state.get('media_sent')
                 or asset_id not in {row['asset_id'] for row in self.conversation_offer(chat_id)}):
             return False
-        state['conversation_sticker'] = asset_id
+        state['conversation_media'] = asset_id
         return True
 
-    async def send_conversation_sticker(self, chat_id, guard=lambda: None, *, source=None):
+    async def send_conversation_media(self, chat_id, guard=lambda: None, *, source=None):
         state = self.runtime.reply_states.get(chat_id)
-        asset_id = state.pop('conversation_sticker', None) if state else None
+        asset_id = state.pop('conversation_media', None) if state else None
         if (not asset_id or not state.get('parts_sent') or state.get('superseded') or state.get('media_sent')
                 or asset_id not in {row['asset_id'] for row in self.conversation_offer(chat_id)}):
             return {'sent': False}
@@ -226,15 +297,51 @@ class TelegramMedia:
         guard()
         reply_to = source.get('telegram_id') if (source and source.get('contact_id') == chat_id
                    and self.store.contact(chat_id)['kind'] == 'group') else None
-        result = await self.send(chat_id, asset_id, 'sticker', guard,
+        kind = asset_id.split(':', 1)[0]
+        result = await self.send(chat_id, asset_id, kind, guard,
                                  **({'reply_to': reply_to} if reply_to else {}))
         state['committed'] = True
         return result
 
+    def delivered_context(self, chat_id, *, before=None, reply_to=None):
+        rows = self.store.rows("""
+            SELECT d.telegram_id,a.asset_id,a.kind,a.label,a.description
+            FROM telegram_media_deliveries d
+            JOIN messages m ON m.contact_id=d.contact_id AND m.telegram_id=d.telegram_id
+            JOIN telegram_media_assets a ON a.asset_id=d.asset_id
+            WHERE m.contact_id=? AND m.context_sender_id=? AND m.context_generation=?
+              AND m.role='assistant' AND (? IS NULL OR m.id<=?)
+            ORDER BY (d.telegram_id IS ?) DESC,d.telegram_id DESC LIMIT 4
+            """, (*self.store.dialog_scope(chat_id), before, before, reply_to))
+        return rows
+
+    def tick_inspection(self, now, settings):
+        if (now < self.next_inspection or (self.inspection_task and not self.inspection_task.done())
+                or not settings['enabled'] or not settings['vision_enabled'] or not self.telegram.ready()):
+            return
+        self.next_inspection = now + 60
+        self.inspection_retry = {key: retry for key, retry in self.inspection_retry.items() if retry > now}
+        for item in self.store.rows("""
+            SELECT a.asset_id,a.kind FROM telegram_media_assets a
+            WHERE a.description='' AND a.kind IN ('sticker','gif')
+            ORDER BY EXISTS (SELECT 1 FROM telegram_media_deliveries d WHERE d.asset_id=a.asset_id) DESC,
+                     a.updated DESC LIMIT 50
+            """):
+            if settings[item['kind'] + 's_enabled'] and item['asset_id'] not in self.inspection_retry:
+                self.inspection_task = self.runtime.spawn(self.describe_in_background(item['asset_id'], now))
+                break
+
+    async def describe_in_background(self, asset_id, now):
+        try:
+            async with asyncio.timeout(35):
+                await self.inspect(asset_id, background=True)
+        except Exception:
+            self.inspection_retry[asset_id] = now + 3600
+
     async def request(self, request):
         return await asyncio.wait_for(self.telegram.client(request), 20)
 
-    async def stickers(self, query='', limit=20):
+    async def stickers(self, query='', limit=20, chat_id=None):
         self.enabled('sticker')
         found = self.collection(query, 'sticker', limit)
         async with self.search_lock:
@@ -268,7 +375,7 @@ class TelegramMedia:
                         if type(error).__name__ == 'FloodWaitError':
                             raise
         unique = {r['asset_id']: r for r in found}
-        return {'items': list(unique.values())[:limit], 'kind': 'sticker'}
+        return {'items': self.varied_stickers(list(unique.values()), chat_id)[:limit], 'kind': 'sticker'}
 
     async def gifs(self, query='', limit=20):
         self.enabled('gif')
@@ -371,7 +478,7 @@ class TelegramMedia:
         if kind == 'photo':
             found = await self.photos(query, 8, chat_id, guard)
         elif kind == 'sticker':
-            found = await self.stickers(query, 8)
+            found = await self.stickers(query, 8, chat_id=chat_id)
         else:
             found = await self.gifs(query or 'happy', 8)
         guard()
@@ -410,7 +517,7 @@ class TelegramMedia:
             guard()
             if (not isinstance(msg, types.Message) or msg.id != candidate or msg.chat_id != chat_id
                     or security_message(msg) or getattr(msg, 'noforwards', False)
-                    or self.store.user_blocked(msg.sender_id or 0)):
+                    or self.store.dialog_blocked(chat_id)):
                 if explicit:
                     raise ValueError('Это медиа недоступно для сохранения')
                 continue
@@ -474,15 +581,23 @@ class TelegramMedia:
             message_id = getattr(sent, 'id', None)
             if type(message_id) is not int:
                 raise ValueError('Telegram не подтвердил отправку медиа; автоматически не повторяю')
+            if inline and kind == 'gif':
+                actual = self.cache(getattr(sent, 'document', None), kind='gif', label=row['label'])
+                if actual:
+                    row = actual
+                    asset_id = actual['asset_id']
             label = {'sticker': 'Стикер', 'gif': 'GIF', 'photo': 'Фото'}[kind]
             self.store.message(chat_id, 'assistant', '['+label+': '+row['label']+']', message_id, kind,
                                reply_to_telegram_id=reply_to)
+            self.store.execute('INSERT OR IGNORE INTO telegram_media_deliveries VALUES (?,?,?,?)',
+                               (chat_id, message_id, asset_id, time.time()))
             if inline:
                 self.capture(sent, chat_id)
             if state:
                 state['media_sent'] = True
             self.store.event(label+' отправлен: '+self.store.contact(chat_id)['name'])
-            return {'sent': True, 'telegram_id': message_id, 'kind': kind}
+            return {'sent': True, 'telegram_id': message_id, 'kind': kind, 'asset_id': asset_id,
+                    'label': row['label'], 'description': row.get('description', '')}
 
     async def save(self, asset_id, remove=False, guard=lambda: None):
         inline = self.inline.get(asset_id)
@@ -534,7 +649,7 @@ class TelegramMedia:
         path.chmod(0o600)
         return path
 
-    async def inspect(self,asset_id,guard=lambda:None):
+    async def inspect(self,asset_id,guard=lambda:None,*,background=False):
         document,row=await self.document(asset_id,guard)
         if row['description']: return {'asset_id':asset_id,'description':row['description']}
         if not self.store.settings()['vision_enabled']: raise ValueError('Распознавание изображений выключено')
@@ -548,7 +663,8 @@ class TelegramMedia:
         try:
             description=await self.runtime.model.inspect_image(image_url(root,relative),
                 'Это отдельный стикер или GIF. Кадры анимации идут по порядку. Коротко опиши сюжет, эмоцию и уместное настроение. '
-                'Не связывай изображение с отправителем или личной перепиской. Не выводи пароли, коды входа или токены.')
+                'Не связывай изображение с отправителем или личной перепиской. Не выводи пароли, коды входа или токены.',
+                **({'background': True} if background else {}))
             guard()
             description=redact_locations(description)[:600]
             if re.search(r'(?i)парол|api.?key|токен|ibsec_|код\s+(?:входа|подтверждения)',description):
@@ -581,7 +697,7 @@ class TelegramMedia:
                 raise ValueError('Количество результатов: 1–20')
             guard()
             if name=='find_stickers':
-                return await self.stickers(args.get('query',''),limit)
+                return await self.stickers(args.get('query',''),limit,chat_id=chat_id)
             if name=='find_gifs':
                 return await self.gifs(args.get('query',''),limit)
             if name=='find_photos':

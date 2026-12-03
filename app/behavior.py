@@ -5,6 +5,18 @@ import re
 REACTIONS = ["❤", "👍", "😁", "🔥", "🥰", "👏", "🤣", "🤔", "😢", "🎉", "😍", "💔", "😴", "🤯", "🫡"]
 
 
+def quick_reaction(text):
+    """Recognize unambiguous standalone messages without an extra model call."""
+    text = text.casefold().strip().rstrip('!. ')
+    if re.fullmatch(r'(?:ах){2,}а?|(?:ха){2,}х?|[😂🤣]+', text):
+        return '🤣'
+    if re.fullmatch(r'(?:спасибо(?: большое)?|большое спасибо|спасибки|благодарю|выручила)', text):
+        return '❤'
+    if re.fullmatch(r'(?:ура+|получилось|сработало|мы победили|[🎉🥳]+)', text):
+        return '🎉'
+    return None
+
+
 def alias_names(aliases):
     names = {name.strip().casefold() for name in aliases.split(",") if name.strip()}
     if names & {'дарья', 'дария', 'daria'}:

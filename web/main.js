@@ -105,8 +105,9 @@ function applyStatus(initial = false) {
   $('nav-contact-count').textContent = state.counts.contacts;
   $('nav-task-count').textContent = state.counts.pending;
   $('footer-counts').textContent = `${state.counts.messages} сообщений · ${state.counts.memories} воспоминаний`;
-  $('ai-state').textContent = state.ai.configured ? 'Ключ добавлен' : 'Не подключён';
-  $('ai-key-hint').textContent = state.ai.configured ? 'Ключ уже сохранён. Оставь поле пустым, чтобы сохранить его' : 'Ключ хранится на сервере и не возвращается в браузер';
+  $('ai-state').textContent = state.ai.status || (state.ai.configured ? 'Ключ добавлен' : 'Не подключён');
+  $('ai-key-hint').textContent = (state.ai.primary_configured ?? state.ai.configured) ? 'Ключ уже сохранён. Оставь поле пустым, чтобы сохранить его' : 'Ключ хранится на сервере и не возвращается в браузер';
+  updateAiFallbackStatus();
   const tg = telegramEditing ? 'disconnected' : state.telegram.state;
   $('tg-state').textContent = ({connected:'Подключён',code:'Ожидает код',password:'Проверка пароля',qr:'Вход по QR-коду'})[tg] || 'Не подключён';
   $('telegram-connected').hidden = tg !== 'connected';
@@ -146,10 +147,14 @@ function applyStatus(initial = false) {
     ['proactive-hours','quiet-start','quiet-end','timezone','hourly-limit','daily-limit','min-interval'].forEach((id, i) => $(id).value = s[['proactive_hours','quiet_start','quiet_end','timezone','hourly_limit','daily_contact_limit','min_interval'][i]]);
     $('ai-base-url').value = s.ai_base_url;
     $('ai-model').value = s.ai_model;
+    $('ai-fallback-enabled').checked = s.ai_fallback_enabled !== false;
+    renderAiFallbacks();
     $('image-enabled').checked = s.image_generation_enabled !== false;
     $('image-base-url').value = s.image_generation_base_url || '';
     $('image-model').value = s.image_generation_model || '';
     $('image-api-mode').value = s.image_generation_api_mode || 'images';
+    $('image-fallback-enabled').checked = s.image_generation_fallback_enabled !== false;
+    renderImageFallbacks();
     $('ai-provider').value = s.ai_base_url.includes('deepseek.com') ? 'deepseek' : s.ai_base_url.includes('openrouter.ai') ? 'openrouter' : 'custom';
     $('telegram-api-id').value = state.telegram.api_id || '';
     updateCharacterCount();
@@ -170,7 +175,9 @@ function applyStatus(initial = false) {
     $('vision-model').value=s.vision_model||'';$('group-aliases').value=s.group_aliases||'';
   }
   updateGiftPolicyStatus();
-  $('image-state').textContent = !state.image_generation?.enabled ? 'Выключена' : state.image_generation?.configured ? 'Подключена' : 'Впиши модель и сохрани подключение';
+  const imageState=state.image_generation;
+  $('image-state').textContent = !imageState?.enabled ? 'Выключена' : imageState.configured ?
+    `Подключена${imageState.fallback_enabled&&imageState.fallback_count?` · резервов: ${imageState.fallback_count}`:''}` : 'Впиши модель и сохрани подключение';
 }
 async function refresh() {
   if (refreshRunning || $('app-shell').hidden || document.hidden) return;
@@ -417,10 +424,26 @@ $('task-form').addEventListener('submit',event=>{event.preventDefault();busy(eve
   $('task-dialog').close();$('task-text').value='';await loadTasks();toast('Сообщение запланировано');
 });});
 async function loadEvents(){
-  const events=await api('/events');const list=$('events-list');list.replaceChildren();
+  const view=$('events-view').value;
+  const events=await api(view==='direct'?'/telegram/direct-requests':'/events');
+  if(view!==$('events-view').value)return;
+  const list=$('events-list');list.replaceChildren();
+  if(view==='direct'){
+    if(!events.length)list.append(node('div','Прямых обращений пока нет','empty-state'));
+    for(const entry of events){
+      const row=node('div',undefined,'event-row');
+      const timings=[['Очередь','queue_ms'],['Основной API','model_ms'],['Резервный API','reserve_ms'],['Отправка','telegram_ms']]
+        .filter(([,key])=>entry[key]!=null)
+        .map(([label,key])=>label+' '+(entry[key]<1000?Math.round(entry[key])+' мс':(entry[key]/1000).toLocaleString('ru-RU',{maximumFractionDigits:1})+' с'));
+      row.append(node('span',date(entry.updated),'event-time'),node('p',`Чат ${entry.chat_id} · сообщение №${entry.message_id} · ${entry.stage}`+(entry.fallback?' · использован резервный API':'')+(timings.length?' · '+timings.join(' · '):'')));
+      list.append(row);
+    }
+    return;
+  }
   if(!events.length)list.append(node('div','Действий пока нет','empty-state'));
   for(const event of events){const row=node('div',undefined,'event-row '+event.level);row.append(node('span',date(event.created),'event-time'),node('p',event.text));list.append(row);}
 }
+$('events-view').addEventListener('change',()=>loadEvents().catch(error=>toast(error.message)));
 $('refresh-events').addEventListener('click',()=>busy($('refresh-events'),loadEvents));
 $('ai-provider').addEventListener('change',()=>{
   const values={deepseek:['https://api.deepseek.com/v1','deepseek-chat'],openrouter:['https://openrouter.ai/api/v1','']};
@@ -430,10 +453,144 @@ $('ai-provider').addEventListener('change',()=>{
 function aiFormValues(){
   return {base_url:$('ai-base-url').value.trim(),model:$('ai-model').value.trim(),key:$('ai-key').value.trim()};
 }
+function aiFallbackValues(row){
+  const input=name=>row.querySelector(`[data-field="${name}"]`);
+  return {id:row.dataset.connectionId||'',name:input('name').value.trim(),enabled:input('enabled').checked,
+    base_url:input('base_url').value.trim(),model:input('model').value.trim(),key:input('key').value.trim(),
+    clear_key:input('clear_key').checked};
+}
+function aiFallbackProbe(row){
+  const values=aiFallbackValues(row);
+  if(values.clear_key&&!values.key)throw new Error('Сначала сохрани удаление ключа или впиши новый ключ для проверки');
+  const probe={base_url:values.base_url,model:values.model||null,key:values.key};
+  if(values.id)probe.fallback_id=values.id;
+  return probe;
+}
+const aiFallbackLimit=4;
+function updateAiFallbackLimit(){
+  const rows=[...$('ai-fallbacks').children];
+  $('ai-add-fallback').disabled=rows.length>=aiFallbackLimit;
+  rows.forEach((row,index)=>{
+    row.querySelector('h3').textContent=`Резерв ${index+1}`;
+    row.querySelector('[data-up]').disabled=index===0;
+    row.querySelector('[data-down]').disabled=index===rows.length-1;
+  });
+}
+function updateAiFallbackStatus(){
+  for(const row of $('ai-fallbacks').children){
+    const connection=state?.ai.connections?.find(item=>item.id===row.dataset.connectionId);
+    row.querySelector('[data-state]').textContent=connection ?
+      (connection.active ? 'Сейчас используется · ' : '')+connection.status : 'Впиши модель и ключ, затем сохрани';
+  }
+}
+let aiFallbackSequence=0;
+function addAiFallback(saved={}){
+  if($('ai-fallbacks').children.length>=aiFallbackLimit)return;
+  const row=document.createElement('div');row.className='ai-fallback';row.dataset.connectionId=saved.id||'';
+  const listId=`ai-reserve-models-${++aiFallbackSequence}`;
+  row.innerHTML=`<div class="ai-fallback-heading"><h3>Резерв</h3><div class="form-actions">
+    <button type="button" class="text-button" data-up aria-label="Повысить приоритет резерва">Выше</button>
+    <button type="button" class="text-button" data-down aria-label="Понизить приоритет резерва">Ниже</button>
+    <button type="button" class="text-button" data-remove>Удалить</button></div></div>
+    <label class="rule-toggle"><span>Использовать это подключение</span><input data-field="enabled" type="checkbox" role="switch"></label>
+    <label>Название<input data-field="name" maxlength="60" placeholder="Например, второй провайдер"></label>
+    <label>Адрес API<input data-field="base_url" type="url" maxlength="250" required placeholder="https://…/v1"></label>
+    <label>Модель<input data-field="model" maxlength="100" list="${listId}" required placeholder="Точное имя модели"><datalist id="${listId}"></datalist></label>
+    <label>API-ключ<input data-field="key" type="password" maxlength="1000" autocomplete="off" placeholder="Сохранённый ключ не показывается"></label>
+    <label class="rule-toggle"><span>Удалить сохранённый ключ</span><input data-field="clear_key" type="checkbox"></label>
+    <p class="hint" data-state role="status"></p>
+    <div class="form-actions"><button type="button" class="secondary" data-test>Проверить модель</button>
+    <button type="button" class="text-button" data-models>Обновить модели</button></div>
+    <p class="hint" data-result role="status"></p>`;
+  for(const field of ['name','base_url','model'])row.querySelector(`[data-field="${field}"]`).value=saved[field]||'';
+  row.querySelector('[data-field="enabled"]').checked=saved.enabled!==false;
+  row.querySelector('[data-remove]').addEventListener('click',()=>{row.remove();updateAiFallbackLimit();});
+  row.querySelector('[data-up]').addEventListener('click',()=>{if(row.previousElementSibling)row.previousElementSibling.before(row);updateAiFallbackLimit();});
+  row.querySelector('[data-down]').addEventListener('click',()=>{if(row.nextElementSibling)row.nextElementSibling.after(row);updateAiFallbackLimit();});
+  const test=row.querySelector('[data-test]');
+  test.addEventListener('click',()=>{
+    if(!['base_url','model'].every(field=>row.querySelector(`[data-field="${field}"]`).reportValidity()))return;
+    busy(test,async()=>{
+      const result=row.querySelector('[data-result]');result.textContent='Проверяю модель…';
+      try{
+        const answer=await api('/ai/test','POST',aiFallbackProbe(row));
+        result.textContent=`Модель отвечает: ${answer.answer}. Сохрани настройки, чтобы использовать подключение в переписках`;
+      }catch(error){result.textContent=error.message;throw error;}
+    });
+  });
+  const models=row.querySelector('[data-models]');
+  models.addEventListener('click',()=>busy(models,async()=>{
+    const probe=aiFallbackProbe(row),result=row.querySelector('[data-result]');
+    try{
+      const found=await api('/ai/models','POST',probe);
+      if(!row.isConnected||JSON.stringify(probe)!==JSON.stringify(aiFallbackProbe(row)))return;
+      row.querySelector('datalist').replaceChildren(...found.models.map(model=>new Option(model,model)));
+      if(!probe.model)row.querySelector('[data-field="model"]').value=found.selected;
+      result.textContent=`Получено моделей: ${found.models.length}`;
+    }catch(error){result.textContent=error.message;throw error;}
+  }));
+  $('ai-fallbacks').append(row);updateAiFallbackLimit();updateAiFallbackStatus();
+}
+function renderAiFallbacks(){
+  $('ai-fallbacks').replaceChildren();
+  for(const row of state.settings.ai_fallbacks||[])addAiFallback(row);
+  updateAiFallbackLimit();
+}
+$('ai-add-fallback').addEventListener('click',()=>addAiFallback());
+$('ai-test-chat').addEventListener('click',()=>busy($('ai-test-chat'),async()=>{
+  $('ai-chat-result').textContent='Проверяю сохранённые подключения…';
+  try{
+    const result=await api('/ai/chat-test','POST',{});
+    state.ai=result.ai;applyStatus();
+    $('ai-chat-result').textContent=`${result.ai.status}. Ответ: ${result.answer}`;
+  }catch(error){$('ai-chat-result').textContent=error.message;throw error;}
+}));
 function imageFormValues(){
   return {base_url:$('image-base-url').value.trim(),model:$('image-model').value.trim(),
     api_mode:$('image-api-mode').value,key:$('image-key').value.trim()};
 }
+function imageFallbackValues(row){
+  const input=name=>row.querySelector(`[data-field="${name}"]`);
+  return {id:row.dataset.connectionId||'',name:input('name').value.trim(),enabled:input('enabled').checked,
+    base_url:input('base_url').value.trim(),model:input('model').value.trim(),api_mode:input('api_mode').value,
+    key:input('key').value.trim(),clear_key:input('clear_key').checked};
+}
+function updateImageFallbackLimit(){
+  $('image-add-fallback').disabled=$('image-fallbacks').children.length>=3;
+}
+function addImageFallback(saved={}){
+  if($('image-fallbacks').children.length>=3)return;
+  const row=document.createElement('div');row.className='image-fallback';row.dataset.connectionId=saved.id||'';
+  row.innerHTML=`<div class="image-fallback-heading"><h3>Резервное подключение</h3><button type="button" class="text-button" data-remove>Удалить</button></div>
+    <label class="rule-toggle"><span>Использовать это подключение</span><input data-field="enabled" type="checkbox" role="switch"></label>
+    <label>Название<input data-field="name" maxlength="80" placeholder="Например, второй провайдер"></label>
+    <label>Адрес API<input data-field="base_url" type="url" maxlength="250" required placeholder="https://…/v1"></label>
+    <label>Модель<input data-field="model" maxlength="200" required placeholder="Точное имя модели для изображений"></label>
+    <label>Формат API<select data-field="api_mode"><option value="images">API изображений · OpenAI-совместимый</option><option value="chat">Генерация через чат · OpenRouter</option></select></label>
+    <label>API-ключ<input data-field="key" type="password" autocomplete="off" placeholder="Сохранённый ключ не показывается"></label>
+    <label class="rule-toggle"><span>Удалить ключ этого подключения</span><input data-field="clear_key" type="checkbox"></label>
+    <div class="form-actions"><button type="button" class="secondary" data-test>Создать пробное фото</button><span class="hint" data-state></span></div>`;
+  for(const field of ['name','base_url','model'])row.querySelector(`[data-field="${field}"]`).value=saved[field]||'';
+  row.querySelector('[data-field="enabled"]').checked=saved.enabled!==false;
+  row.querySelector('[data-field="api_mode"]').value=saved.api_mode||'images';
+  row.querySelector('[data-state]').textContent=state?.image_generation?.configured_fallback_ids?.includes(saved.id)?'Ключ сохранён':'Впиши модель и ключ, затем сохрани';
+  row.querySelector('[data-remove]').addEventListener('click',()=>{row.remove();updateImageFallbackLimit();});
+  const test=row.querySelector('[data-test]');
+  test.addEventListener('click',()=>busy(test,async()=>{
+    const values=imageFallbackValues(row);
+    if(values.clear_key&&!values.key)throw new Error('Сначала сохрани удаление ключа или впиши новый ключ для пробы');
+    const probe={base_url:values.base_url,model:values.model,api_mode:values.api_mode,key:values.key};
+    if(values.id)probe.fallback_id=values.id;
+    await createImagePreview(probe);
+  }));
+  $('image-fallbacks').append(row);updateImageFallbackLimit();
+}
+function renderImageFallbacks(){
+  $('image-fallbacks').replaceChildren();
+  for(const row of state.settings.image_generation_fallbacks||[])addImageFallback(row);
+  updateImageFallbackLimit();
+}
+$('image-add-fallback').addEventListener('click',()=>addImageFallback());
 let imageDiscoveryTimer, imageDiscoveryRunning=false;
 async function discoverImageModels(){
   const fields=imageFormValues();
@@ -457,17 +614,19 @@ for(const id of ['image-base-url','image-key'])$(id).addEventListener('input',qu
 $('image-refresh-models').addEventListener('click',()=>busy($('image-refresh-models'),discoverImageModels));
 $('image-form').addEventListener('submit',event=>{event.preventDefault();busy(event.submitter,async()=>{
   clearTimeout(imageDiscoveryTimer);
-  await api('/ai/images/config','POST',{...imageFormValues(),enabled:$('image-enabled').checked,clear_key:$('image-clear-key').checked});
+  await api('/ai/images/config','POST',{...imageFormValues(),enabled:$('image-enabled').checked,clear_key:$('image-clear-key').checked,
+    fallback_enabled:$('image-fallback-enabled').checked,fallbacks:[...$('image-fallbacks').children].map(imageFallbackValues)});
   $('image-key').value='';$('image-clear-key').checked=false;
   state=await api('/status');applyStatus();
+  renderImageFallbacks();
   $('image-result').textContent=state.image_generation.configured?'Сохранено. Теперь можно попросить Дарью нарисовать в личке или группе':'Настройки сохранены. Для этого адреса нужен API-ключ';
   toast('Модель генерации сохранена');
 });});
-$('image-test').addEventListener('click',()=>busy($('image-test'),async()=>{
+async function createImagePreview(values){
   clearTimeout(imageDiscoveryTimer);$('image-preview').hidden=true;
   $('image-result').textContent='Создаю пробное изображение…';
   try{
-    const started=await api('/ai/images/test','POST',imageFormValues());
+    const started=await api('/ai/images/test','POST',values);
     let result;
     for(let attempt=0;attempt<150;attempt++){
       result=await api('/ai/images/test/'+encodeURIComponent(started.run_id));
@@ -479,7 +638,8 @@ $('image-test').addEventListener('click',()=>busy($('image-test'),async()=>{
     $('image-preview').src=result.image;$('image-preview').hidden=false;
     $('image-result').textContent='Изображение создано. Сохрани настройки, чтобы использовать эту модель в Telegram';
   }catch(error){$('image-result').textContent=error.message;throw error;}
-}));
+}
+$('image-test').addEventListener('click',()=>busy($('image-test'),()=>createImagePreview(imageFormValues())));
 let autoProbeTimer, autoProbeRunning=false;
 function populateModels(models){
   $('ai-models').replaceChildren();$('ai-model-select').replaceChildren(new Option('Выбрать модель из API',''));
@@ -510,12 +670,14 @@ $('ai-model-select').addEventListener('change',()=>{if($('ai-model-select').valu
 $('refresh-models').addEventListener('click',()=>busy($('refresh-models'),()=>discoverAndCheck(false)));
 $('ai-form').addEventListener('submit',event=>{event.preventDefault();busy(event.submitter,async()=>{
   clearTimeout(autoProbeTimer);
-  await api('/ai/config','POST',aiFormValues());
-  $('ai-key').value='';state=await api('/status');applyStatus();toast('Модель сохранена');
+  await api('/ai/config','POST',{...aiFormValues(),clear_key:$('ai-clear-key').checked,
+    fallback_enabled:$('ai-fallback-enabled').checked,fallbacks:[...$('ai-fallbacks').children].map(aiFallbackValues)});
+  $('ai-key').value='';$('ai-clear-key').checked=false;
+  state=await api('/status');applyStatus();renderAiFallbacks();toast('Модель и резервные подключения сохранены');
 });});
 $('test-ai').addEventListener('click',()=>{
   clearTimeout(autoProbeTimer);
-  if(!$('ai-form').reportValidity())return;
+  if(!['ai-base-url','ai-model'].every(id=>$(id).reportValidity()))return;
   busy($('test-ai'),async()=>{
     await api('/ai/test','POST',aiFormValues());
     const pending=$('ai-key').value.trim() || $('ai-base-url').value.trim().replace(/\/$/,'')!==state.settings.ai_base_url.replace(/\/$/,'') || $('ai-model').value.trim()!==state.settings.ai_model;

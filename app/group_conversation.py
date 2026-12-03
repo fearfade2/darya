@@ -9,8 +9,9 @@ from weakref import WeakValueDictionary
 
 from telethon import types, utils
 
-from .behavior import alias_names
+from .behavior import addressed, alias_names
 from .privacy import redact_locations
+from .telegram_media import audio_attachment
 
 
 GREETINGS = {'привет', 'здравствуй', 'здравствуйте', 'салют', 'хай', 'hello', 'hi', 'hey'}
@@ -156,7 +157,9 @@ class GroupConversation:
         self.locks = WeakValueDictionary()
         self.decisions = asyncio.Semaphore(2)
 
-    def remember(self, chat_id, message, sender=None):
+    def remember(self, chat_id, message, sender=None, *, transcript=None):
+        if isinstance(message, types.MessageEmpty):
+            return
         if type(getattr(message,'id',None)) is not int:
             return
         peer = getattr(message,'peer_id',None)
@@ -166,7 +169,10 @@ class GroupConversation:
         sender_id = getattr(message,'sender_id',None) or getattr(sender,'id',None)
         name = ' '.join(v for v in [getattr(sender,'first_name',''),getattr(sender,'last_name','')] if v)
         name = name or getattr(sender,'title','') or str(sender_id or '')
-        text = getattr(message,'raw_text',None) or getattr(message,'message','') or ''
+        text = transcript or getattr(message,'raw_text',None) or getattr(message,'message','') or ''
+        audio = audio_attachment(message)
+        if audio:
+            text = '\n'.join(part for part in (text, audio) if part)
         if not text:
             text = '[Голосовое сообщение]' if getattr(message,'voice',None) else '[Вложение или событие группы]'
         created = getattr(message,'date',None)
@@ -179,7 +185,7 @@ class GroupConversation:
         self.store.group_message(chat_id,message.id,text,sender_id=sender_id,sender_name=name,
             username=getattr(sender,'username','') or '', reply_to=reply_message_id(message),
             topic_id=topic_id(message),outgoing=bool(getattr(message,'out',False) or sender_id is not None and sender_id==self.telegram.account_id),
-            forwarded=bool(getattr(message,'fwd_from',None)),created=created)
+            forwarded=bool(getattr(message,'fwd_from',None) or getattr(message,'via_bot_id',None)),created=created)
 
     async def prepare(self, event, sender):
         chat_id = event.chat_id
@@ -230,6 +236,42 @@ class GroupConversation:
 
     async def should_reply(self, event, sender):
         return await self.should_join(event.chat_id,sender.id,event.id)
+
+    def voice_follows_address(self, event, sender_id):
+        settings = self.store.settings()
+        if not settings['group_names_enabled']:
+            return False
+        history = self.store.group_history(event.chat_id, topic_id=topic_id(event.message), before=event.id-1, limit=1)
+        if not history:
+            return False
+        previous = history[0]
+        created = getattr(event.message, 'date', None)
+        elapsed = (created.timestamp() if created else time.time()) - previous['created']
+        return (previous['sender_id'] == sender_id and not previous['forwarded'] and 0 <= elapsed <= 8
+                and addressed(previous['text'], settings['group_aliases'])
+                and attention_ping(previous['text'], alias_names(settings['group_aliases'])))
+
+    async def restore_quoted_voice(self, chat_id, message, quote, language):
+        voice = self.telegram.voice_attribute(quote)
+        if not voice or topic_id(quote) != topic_id(message):
+            return
+        scope = self.store.dialog_scope(chat_id, 0)
+        rows = self.store.group_chain(chat_id, quote.id, 1)
+        unresolved = ('[Голосовое сообщение]', '[Вложение: содержимое не распознано]', '[Вложение или событие группы]')
+        if not rows or rows[0]['text'] not in unresolved:
+            return
+        try:
+            text = await self.telegram.transcribe_voice(quote, voice, language)
+        except Exception as error:
+            self.store.event('Голосовое в цитате: ' + type(error).__name__, 'error')
+            return
+        if not self.store.scope_active(scope):
+            return
+        self.remember(chat_id, quote, transcript=text)
+        self.store.execute("UPDATE messages SET text=?,kind='voice' WHERE contact_id=? AND telegram_id=? "
+                           "AND role='user' AND text IN (?,?,?) AND context_generation=COALESCE("
+                           "(SELECT generation FROM dialog_contexts WHERE contact_id=? AND sender_id=context_sender_id),0)",
+                           (text, chat_id, quote.id, *unresolved, chat_id))
 
     async def should_join(self, chat_id, author_id, telegram_id, *, first_message_id=None, direct=False):
         settings = self.store.settings()
@@ -322,7 +364,7 @@ class GroupConversation:
                 messages = [{'role':'system','content':prompt},{'role':'user','content':json.dumps(data,ensure_ascii=False)}]
                 for attempt in range(2):
                     result = await self.runtime.model.completion(messages,with_tools=False,max_tokens=2048,
-                                                                 temperature=0,json_object=True)
+                                                                 temperature=0,json_object=True,background=True)
                     if result.get('tool_calls'):
                         return False
                     try:

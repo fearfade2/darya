@@ -50,7 +50,7 @@ async def verify(model, routes, sources, text):
                                           'repository_links':repository_links(sources)},ensure_ascii=False)}
     ]
     for attempt in range(2):
-        result=await model.completion(messages,with_tools=False,max_tokens=4096)
+        result=await model.completion(messages,with_tools=False,max_tokens=4096,background=True)
         if result.get('tool_calls'):raise ValueError('Проверка темы вернула инструменты вместо решения')
         try:return decode(result,routes,sources)
         except ValueError as error:

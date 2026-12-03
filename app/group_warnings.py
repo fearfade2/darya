@@ -332,7 +332,7 @@ class GroupWarnings:
                 answer=await self.runtime.model.completion([
                     {'role':'system','content':prompt},
                     {'role':'user','content':json.dumps({'rules':policy['rules'],'current':{'id':event.id,'text':(event.raw_text or '')[:4000]},'context':context},ensure_ascii=False)}
-                ],with_tools=False,max_tokens=4096,temperature=0,json_object=True)
+                ],with_tools=False,max_tokens=4096,temperature=0,json_object=True,background=True)
                 if answer.get('tool_calls'):
                     return False
                 data=json.loads(answer.get('content') or '')

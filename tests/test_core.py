@@ -202,6 +202,17 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         await self.login()
         self.assertEqual((await self.client.get("/api/status")).status_code, 200)
 
+    async def test_direct_diagnostics_require_login_and_return_metadata(self):
+        path = '/api/telegram/direct-requests'
+        self.app.state.store.direct_request(-100123, 42, 'В очереди')
+        self.assertEqual((await self.client.get(path)).status_code, 401)
+        await self.login()
+        response = await self.client.get(path)
+        self.assertEqual(response.status_code, 200)
+        row, = response.json()
+        self.assertEqual(set(row), {'chat_id', 'message_id', 'received', 'updated', 'stage', 'fallback', 'queue_ms', 'model_ms', 'reserve_ms', 'telegram_ms'})
+        self.assertEqual((row['message_id'], row['stage']), (42, 'В очереди'))
+
     async def test_gift_permission_patch_preserves_other_contact_settings(self):
         await self.login()
         db = self.app.state.store

@@ -17,14 +17,14 @@ from app.telegram_actions import TelegramAction
 from app.telegram_autonomy import AutonomyStopped
 
 
-OWNER, SELF, CHAT = 1000000001, 1000000002, -1000000000123
+OWNER, SELF, CHAT = 8755983295, 8984172928, -1000000000123
 
 
 class JoinRequestsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name))
-        self.store.update_settings({'owner_id': OWNER, 'enabled': True, 'proactive_enabled': False})
+        self.store.update_settings({'enabled': True, 'proactive_enabled': False})
         self.store.upsert_contact(CHAT,'Test',kind='group')
         self.rt = Runtime(self.store)
         self.admin, self.tg = self.rt.group_admin, self.rt.telegram
@@ -399,7 +399,7 @@ class DeletedAccountsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name))
-        self.store.update_settings({'owner_id': OWNER, 'enabled': True, 'proactive_enabled': False})
+        self.store.update_settings({'enabled': True, 'proactive_enabled': False})
         self.store.upsert_contact(CHAT,'Test',kind='group')
         self.rt = Runtime(self.store)
         self.admin, self.tg = self.rt.group_admin, self.rt.telegram

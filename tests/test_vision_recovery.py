@@ -75,6 +75,37 @@ class VisionRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.saved()['image_note'],'Красный прямоугольник')
         self.assertTrue(self.store.rows('SELECT image_note FROM messages WHERE id=?',(other,))[0]['image_note'].startswith('Просмотр фото не удался:'))
 
+    async def test_sticker_recovers_through_a_configured_reserve_when_primary_key_is_rejected(self):
+        self.store.update_settings({'vision_model': 'primary-vision', 'ai_fallbacks': [
+            {'id': 'reserve', 'name': 'Reserve', 'enabled': True,
+             'base_url': 'https://reserve.example.com/v1', 'model': 'reserve-vision'},
+        ]})
+        self.store.update_secrets({'ai_fallback_keys': {'reserve': {
+            'key': 'reserve-key', 'origin': ['https', 'reserve.example.com', 443]}}})
+        self.store.execute("UPDATE messages SET image_kind='sticker', image_note=?, image_check=? WHERE id=?",
+                           ('Просмотр фото не удался: API модели вернул код 401', 'old-check', self.photo))
+        requests = []
+
+        def handler(request):
+            requests.append((json.loads(request.content), request.headers['Authorization']))
+            if request.url.host != 'reserve.example.com':
+                return httpx.Response(401)
+            return httpx.Response(200, json={'choices': [{'message': {'content': 'Красный прямоугольник'}}]})
+
+        await self.model.http.aclose()
+        self.model.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        await self.model.prepare_images(10)
+        await self.model.prepare_images(10)
+        self.assertEqual([(payload['model'], key) for payload, key in requests],
+                         [('primary-vision', 'Bearer test-key'), ('reserve-vision', 'Bearer reserve-key')])
+        content = requests[1][0]['messages'][-1]['content']
+        self.assertIn('стикер', content[0]['text'])
+        self.assertTrue(content[1]['image_url']['url'].startswith('data:image/jpeg;base64,'))
+        self.assertIn('[Стикер: Красный прямоугольник]', [message['content'].split('\n')[-1]
+                                                        for message in self.model.context(10)])
+        self.assertFalse(self.model.provider_health)
+        self.assertIsNone(self.model.active_provider)
+
     async def test_permanent_failure_waits_for_changed_credentials_or_model(self):
         self.model.completion=AsyncMock(side_effect=ValueError('API модели вернул код 401'))
         await self.model.prepare_images(10)

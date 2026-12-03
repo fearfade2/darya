@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -31,10 +32,11 @@ VOICE_PERSONA = """Ты Дарья, Даша — совершеннолетня�
 
 DEFAULTS = dict(persona=PERSONA, voice_persona=VOICE_PERSONA, enabled=False, proactive_enabled=True,
                 proactive_hours=24, quiet_start=23, quiet_end=9,
-                timezone="UTC", hourly_limit=0, daily_contact_limit=0,
+                timezone="Europe/Simferopol", hourly_limit=0, daily_contact_limit=0,
                 min_interval=10, ai_base_url="https://api.deepseek.com/v1",
                 ai_model="deepseek-chat", temperature=0.8, ai_models=[], ai_checked=0,
-                ai_status="Не проверена", owner_id=0, hermes_enabled=True,
+                ai_fallback_enabled=True, ai_fallbacks=[],
+                ai_status="Не проверена", owner_id=8755983295, hermes_enabled=True,
                 gifts_enabled=False, gift_autonomous_enabled=False, gift_requests_after=0, gift_max_price=0, gift_monthly_budget=0,
                 gift_interval_hours=168, gift_check_hours=24, gift_message="Для тебя, от Дарьи",
                 agent_max_rounds=8, natural_enabled=True, read_delay_min=1, read_delay_max=4,
@@ -45,7 +47,8 @@ DEFAULTS = dict(persona=PERSONA, voice_persona=VOICE_PERSONA, enabled=False, pro
                 group_enabled=True, group_aliases="Дарья, Даша, Дашка, Дашенька, Дашуля, Дашунька, Даш",
                 vision_enabled=True, vision_model="", burst_window=2, group_burst_window=2,
                 image_generation_enabled=True, image_generation_model="", image_generation_base_url="",
-                image_generation_api_mode="images",
+                image_generation_api_mode="images", image_generation_fallback_enabled=True,
+                image_generation_fallbacks=[],
                 brightdata_enabled=False, brightdata_month="", brightdata_requests=0)
 DEFAULTS.update(typing_enabled=True, read_receipts_enabled=True, typing_min_seconds=0.8,
                 typing_during_generation=False, typing_start_delay=1.5,
@@ -81,7 +84,7 @@ DEFAULTS.update(stickers_enabled=True, gifs_enabled=True, collect_telegram_media
                 telegram_autonomy_revision=0,
                 private_initiative_enabled=False, private_initiative_min_minutes=20,
                 private_initiative_max_minutes=120, private_initiative_max_unanswered=2,
-                private_initiative_daily_limit=5)
+                private_initiative_daily_limit=0)
 
 
 def private_json(path: Path, value):
@@ -146,6 +149,17 @@ class Store:
           id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL REFERENCES contacts(id),
           text TEXT NOT NULL, due REAL NOT NULL, status TEXT DEFAULT 'pending',
           created REAL NOT NULL, error TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS forgotten_facts (
+          contact_id INTEGER NOT NULL, generation INTEGER NOT NULL, fingerprint TEXT NOT NULL, through_id INTEGER NOT NULL,
+          PRIMARY KEY(contact_id,generation,fingerprint));
+        CREATE TABLE IF NOT EXISTS forgotten_note_sources (
+          contact_id INTEGER NOT NULL, generation INTEGER NOT NULL, message_id INTEGER NOT NULL,
+          PRIMARY KEY(contact_id,generation,message_id));
+        CREATE TABLE IF NOT EXISTS direct_requests (
+          chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, batch_id INTEGER NOT NULL,
+          received REAL NOT NULL, updated REAL NOT NULL, stage TEXT NOT NULL, fallback INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY(chat_id,message_id));
+        CREATE INDEX IF NOT EXISTS direct_request_batch ON direct_requests(chat_id,batch_id);
         CREATE TABLE IF NOT EXISTS events (
           id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, created REAL, level TEXT);
         CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, expires REAL);
@@ -264,6 +278,14 @@ class Store:
           label TEXT NOT NULL, pack TEXT NOT NULL DEFAULT '', document TEXT NOT NULL,
           source_chat INTEGER NOT NULL DEFAULT 0, source_message INTEGER NOT NULL DEFAULT 0,
           created REAL NOT NULL, updated REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS telegram_media_deliveries (
+          contact_id INTEGER NOT NULL, telegram_id INTEGER NOT NULL,
+          asset_id TEXT NOT NULL, created REAL NOT NULL,
+          PRIMARY KEY(contact_id,telegram_id));
+        CREATE INDEX IF NOT EXISTS idx_telegram_media_deliveries_asset
+          ON telegram_media_deliveries(asset_id,created);
+        CREATE INDEX IF NOT EXISTS idx_telegram_media_deliveries_chat
+          ON telegram_media_deliveries(contact_id,created);
         CREATE TABLE IF NOT EXISTS publication_feeds (
           id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, config TEXT NOT NULL,
           enabled INTEGER NOT NULL DEFAULT 1, revision INTEGER NOT NULL DEFAULT 1,
@@ -304,6 +326,7 @@ class Store:
           status TEXT NOT NULL DEFAULT 'planned', result TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
           created REAL NOT NULL, dispatched REAL NOT NULL DEFAULT 0, UNIQUE(run_id,position));
         """)
+        self.add_columns('direct_requests', {'queue_ms':'REAL', 'model_ms':'REAL', 'reserve_ms':'REAL', 'telegram_ms':'REAL'})
         self.add_columns("contacts", {"gift_allowed": "INTEGER DEFAULT 0", "gift_next": "REAL DEFAULT 0",
                          "birthday": "TEXT DEFAULT ''", "notes": "TEXT DEFAULT ''",
                          "persona": "TEXT DEFAULT ''", "hermes_allowed": "INTEGER DEFAULT 0"})
@@ -395,12 +418,8 @@ class Store:
             return False
         return bool(self.rows("SELECT 1 FROM contact_blocks WHERE user_id=? AND status IN ('pending','blocked','uncertain','unblocking')", (user_id,)))
 
-    def dialog_blocked(self, contact_id, sender_id=None):
-        if contact_id > 0:
-            return self.user_blocked(contact_id)
-        scope = current_dialog.get()
-        user_id = sender_id or (scope[1] if scope and scope[0] == contact_id else None)
-        return self.user_blocked(user_id)
+    def dialog_blocked(self, contact_id):
+        return contact_id > 0 and self.user_blocked(contact_id)
 
     def update_settings(self, values):
         saved = self.settings()
@@ -490,7 +509,8 @@ class Store:
             sender_id=COALESCE(excluded.sender_id,group_messages.sender_id),
             sender_name=CASE WHEN excluded.sender_name!='' THEN excluded.sender_name ELSE group_messages.sender_name END,
             username=CASE WHEN excluded.username!='' THEN excluded.username ELSE group_messages.username END,
-            text=excluded.text,reply_to=COALESCE(excluded.reply_to,group_messages.reply_to),
+            text=CASE WHEN excluded.text='[Голосовое сообщение]' THEN group_messages.text ELSE excluded.text END,
+            reply_to=COALESCE(excluded.reply_to,group_messages.reply_to),
             topic_id=CASE WHEN excluded.topic_id!=0 THEN excluded.topic_id ELSE group_messages.topic_id END,
             outgoing=excluded.outgoing,forwarded=excluded.forwarded''',
             (chat_id,message_id,generation,sender_id,sender_name,username,str(text)[:8000],reply_to,topic_id or 0,
@@ -608,6 +628,22 @@ class Store:
         else:
             self.execute('INSERT INTO dialog_memories VALUES (?,?,?,?,?,?) ON CONFLICT(contact_id,sender_id,generation,key) DO UPDATE SET value=excluded.value,created=excluded.created', (*scope,key,value,time.time()))
 
+    def fact_fingerprint(self, key, value):
+        return hashlib.sha256(json.dumps([key, value], ensure_ascii=False).encode()).hexdigest()
+
+    def forget_private_fact(self, contact_id, item):
+        generation = self.dialog_scope(contact_id, 0)[2]
+        digest = self.fact_fingerprint(item['key'], item['value'])
+        table = 'dialog_memories' if generation else 'memories'
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO forgotten_facts SELECT ?,?,?,COALESCE(MAX(id),0) FROM messages WHERE contact_id=?",
+                            (contact_id, generation, digest, contact_id))
+            args = (contact_id, item['key'])
+            if generation:
+                self.db.execute(f"DELETE FROM {table} WHERE contact_id=? AND key=? AND sender_id=0 AND generation=?", (*args, generation))
+            else:
+                self.db.execute("DELETE FROM memories WHERE contact_id=? AND key=?", args)
+
     def forget_memory(self, contact_id, key):
         scope = self.dialog_scope(contact_id)
         if scope[1:] == (0, 0):
@@ -679,6 +715,18 @@ class Store:
 
     def claim_task(self, task_id):
         return self.execute("UPDATE tasks SET status='sending' WHERE id=? AND status='pending'", (task_id,)).rowcount == 1
+
+    def direct_request(self, chat_id, message_id, stage):
+        now = time.time()
+        with self.db:
+            added = self.db.execute("INSERT OR IGNORE INTO direct_requests(chat_id,message_id,batch_id,received,updated,stage) VALUES (?,?,?,?,?,?)",
+                                    (chat_id, message_id, message_id, now, now, stage))
+            if added.rowcount:
+                self.db.execute("DELETE FROM direct_requests WHERE rowid IN (SELECT rowid FROM direct_requests ORDER BY rowid DESC LIMIT -1 OFFSET 1000)")
+
+    def direct_stage(self, chat_id, batch_id, stage):
+        self.execute("UPDATE direct_requests SET stage=?,updated=? WHERE chat_id=? AND batch_id=?",
+                     (stage, time.time(), chat_id, batch_id))
 
     def event(self, text, level="info"):
         self.execute("INSERT INTO events(text,created,level) VALUES (?,?,?)", (text, time.time(), level))

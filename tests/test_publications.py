@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import time
 from types import SimpleNamespace as NS
@@ -43,6 +44,54 @@ class PublicationFixture(TelegramFixture):
         return post
 
 class PublicationTests(PublicationFixture):
+    async def test_referral_links_are_cleaned_before_model_prompt_and_delivery(self):
+        feed=await self.feed(mode='draft',include_attribution=False)
+        await self.pub.collect(feed,lambda:None)
+        self.store.execute('UPDATE publication_items SET text=?,payload=?',
+            ('Полезный сервис для работы с данными. '*10+' https://site.example/refwqq?ref=owner',
+             json.dumps({'links':['https://site.example/refwqq?ref=owner']})))
+        self.replies({'publish':True,'text':'Полезный сервис для работы с данными.','source_ids':[1],
+                      'links':['https://site.example/']})
+        post=await self.pub.make_draft(feed,lambda:None)
+        prompt=self.rt.model.completion.call_args.args[0][1]['content']
+        self.assertNotIn('refwqq',prompt);self.assertNotIn('ref=owner',prompt)
+        await self.pub.publish(post)
+        sent=self.client.send_message.call_args.args[1]
+        self.assertIn('https://site.example/',sent)
+        self.assertNotIn('refwqq',sent);self.assertNotIn('ref=owner',sent)
+
+    async def test_existing_unsent_draft_is_cleaned_at_delivery(self):
+        feed=await self.feed(mode='draft');post=await self.draft(feed)
+        self.store.execute('UPDATE publication_posts SET text=? WHERE id=?',
+                           ('Сайт https://site.example/docs?ref=owner&id=42',post))
+        await self.pub.publish(post)
+        self.assertEqual(self.client.send_message.call_args.args[1],'Сайт https://site.example/docs?id=42')
+
+    async def test_cleaning_existing_draft_discards_duplicate_without_resending(self):
+        feed=await self.feed(mode='draft');post=await self.draft(feed)
+        self.store.execute('UPDATE publication_posts SET text=? WHERE id=?',
+                           ('Сайт https://site.example/docs?ref=owner&id=42',post))
+        cleaned='Сайт https://site.example/docs?id=42'
+        duplicate=self.store.execute("""INSERT INTO publication_posts
+            (feed_id,feed_revision,target_id,text,source_ids,fingerprint,status,created)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            (feed['id'],feed['revision'],feed['target_id'],cleaned,'[]',
+             hashlib.sha256(cleaned.encode()).hexdigest(),'sent',time.time())).lastrowid
+        result=await self.pub.publish(post)
+        self.assertFalse(result['sent'])
+        self.assertEqual(result['duplicate_post_id'],duplicate)
+        self.assertEqual(self.store.rows('SELECT status,text FROM publication_posts WHERE id=?',(post,)),
+                         [{'status':'discarded','text':cleaned}])
+        self.assertEqual(self.store.rows('SELECT status FROM publication_items'),[{'status':'skipped'}])
+        self.client.send_message.assert_not_awaited()
+
+    async def test_zero_daily_limit_allows_more_posts_without_changing_interval(self):
+        feed=await self.feed(mode='draft',daily_limit=0);post=await self.draft(feed)
+        self.store.execute("INSERT INTO publication_posts(feed_id,feed_revision,target_id,text,source_ids,fingerprint,status,created,dispatched) VALUES (?,?,?,?,?,?,?, ?,?)",
+            (feed['id'],feed['revision'],feed['target_id'],'old','[]','old','sent',time.time(),time.time()))
+        self.assertTrue((await self.pub.publish(post))['sent'])
+        self.assertEqual(self.pub.feed(feed['id'])['config']['interval_minutes'],feed['config']['interval_minutes'])
+
     async def test_missing_required_draft_fields_are_repaired_before_any_write(self):
         feed=await self.feed(mode='draft',include_attribution=False)
         await self.pub.collect(feed,lambda:None)

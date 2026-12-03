@@ -90,6 +90,44 @@ class GroupCadenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tg.send.call_args.kwargs['reply_to'],2)
         self.assertEqual(self.db.rows("SELECT reply_to_telegram_id FROM messages WHERE role='assistant'")[0]['reply_to_telegram_id'],2)
 
+    async def test_direct_diagnostic_preserves_source_id_in_batch(self):
+        self.receive(1,'Даша, как собрать секретный проект?',direct=True)
+        self.receive(2,'И как проверить сборку?')
+        await self.finish()
+        rows = self.db.rows('SELECT * FROM direct_requests')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['message_id'], rows[0]['batch_id'], rows[0]['stage']), (1, 2, 'Ответ отправлен'))
+        self.assertNotIn('секретный', str(rows))
+        self.assertGreater(rows[0]['queue_ms'], 0)
+        self.receive(1,'Повторное событие Telegram',direct=True)
+        self.assertEqual(rows, self.db.rows('SELECT * FROM direct_requests'))
+
+    async def test_disabled_group_reports_only_addressed_message(self):
+        self.db.update_settings({'group_enabled': False})
+        await self.tg.on_message(self.event(1,'Даша, привет'))
+        await self.tg.on_message(self.event(2,'Обсуждаем проект'))
+        rows = self.db.rows('SELECT message_id,stage FROM direct_requests')
+        self.assertEqual(rows, [{'message_id': 1, 'stage': 'Ответы в группах отключены'}])
+        self.tg.send.assert_not_awaited()
+
+    async def test_group_can_react_without_sending_an_unneeded_reply(self):
+        self.tg.react = AsyncMock()
+        self.rt.model.completion.return_value = {'content': '{"reply":false}'}
+        self.receive(1, 'Ахахаха')
+        await self.finish()
+        self.tg.react.assert_awaited_once_with(CHAT, 1, '🤣')
+        self.tg.send.assert_not_awaited()
+        self.receive(2, 'Получилось!')
+        await self.finish()
+        self.tg.react.assert_awaited_once()
+
+    async def test_private_thanks_keeps_reply_and_adds_reaction(self):
+        self.db.upsert_contact(10, 'Собеседник')
+        self.tg.react = AsyncMock()
+        await self.rt.reply(10, text='Спасибо большое!', telegram_id=1, prepared=True)
+        self.tg.send.assert_awaited_once()
+        self.tg.react.assert_awaited_once_with(10, 1, '❤')
+
     async def test_ordinary_callback_collects_messages_before_model_decision(self):
         await self.tg.on_message(self.event(1,'Даша, как собрать'))
         await self.tg.on_message(self.event(2,'этот проект?'))

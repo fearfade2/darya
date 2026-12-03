@@ -103,7 +103,7 @@ class GroupInitiative:
         async with lock:
             now = time.time()
             snapshot = self.snapshot(chat_id, now, requested)
-            if not snapshot:
+            if not snapshot or not await self.runtime.group_write_ready(chat_id):
                 return False
             try:
                 self.runtime.rate_check(chat_id, now, self.store.settings())
@@ -162,7 +162,7 @@ class GroupInitiative:
                 data['notebook'] = self.runtime.notebook.view(chat_id,key[1])
                 result = await self.runtime.model.completion([
                     {'role': 'system', 'content': prompt},
-                    {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}], with_tools=False, max_tokens=500)
+                    {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}], with_tools=False, max_tokens=500, background=True)
                 message, wait = self.parse(result)
                 guard()
                 self.store.execute('UPDATE group_initiatives SET next_check=? WHERE chat_id=? AND topic_id=? AND generation=? AND source_id=?',
@@ -188,7 +188,7 @@ class GroupInitiative:
                 raise
             except Exception as error:
                 if type(error).__name__ in {'ChatWriteForbiddenError', 'UserBannedInChannelError', 'ChannelPrivateError'}:
-                    self.runtime.write_forbidden_until[chat_id] = time.time() + 1800
+                    self.runtime.write_forbidden_until[chat_id] = time.time() + 30
                 if dispatched:
                     self.store.execute("UPDATE group_initiatives SET status='uncertain' WHERE chat_id=? AND topic_id=? AND generation=? AND source_id=?", key)
                 self.store.event('Инициатива в группе: ' + type(error).__name__, 'error')

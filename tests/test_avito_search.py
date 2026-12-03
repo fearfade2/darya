@@ -13,7 +13,7 @@ from app.runtime import Runtime
 from app.security import create_session
 from app.store import Store
 
-OWNER = 1000000001
+OWNER = 8755983295
 TEXT = 'найди на авито топ 5 свежих обьявлений айфон 11 по москве'
 GAMING_TEXT = 'найди короче мне ноутбук на авито игровой чтоб был до 60к рублей только в симферополе и мощненький чтоб был'
 GAMING_ARGS = dict(query='игровой ноутбук',city='Симферополь',max_price=60000,max_items=5,newest=False,
@@ -26,7 +26,7 @@ class AvitoSearchTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(Path(self.tmp.name))
         self.store.upsert_contact(OWNER, 'Владелец')
         self.store.upsert_contact(10, 'Другой')
-        self.store.update_settings({'owner_id': OWNER, 'enabled': True, 'brightdata_enabled': True, 'natural_enabled': False, 'min_interval': 0, 'burst_window': 0.01})
+        self.store.update_settings({'enabled': True, 'brightdata_enabled': True, 'natural_enabled': False, 'min_interval': 0, 'burst_window': 0.01})
         self.store.update_secrets({'brightdata_key': 'test'})
         self.rt = Runtime(self.store)
         self.rt.model.run = AsyncMock()
@@ -186,7 +186,7 @@ class AvitoSearchTests(unittest.IsolatedAsyncioTestCase):
                 response = await client.post(f'/api/contacts/{OWNER}/retry-website',json={'telegram_id':202})
             self.assertEqual(response.status_code,200)
             before = len(self.store.rows('SELECT * FROM jobs'))
-            self.rt.model.plan_owner.return_value = [{'name':'send_message_to','args':{'recipient':'@recipient_test','text':'привет'}}]
+            self.rt.model.plan_owner.return_value = [{'name':'send_message_to','args':{'recipient':'@featfade','text':'привет'}}]
             with patch.dict('os.environ',{'PUBLIC_ORIGINS':'http://test'}):
                 response = await client.post(f'/api/contacts/{OWNER}/retry-website',json={'telegram_id':202})
             self.assertEqual(response.status_code,400)
@@ -229,7 +229,7 @@ class AvitoSearchTests(unittest.IsolatedAsyncioTestCase):
         from app.api import app
         app.state.store, app.state.runtime = self.store, self.rt
         self.store.message(OWNER, 'user', TEXT, 202, sender_id=OWNER)
-        self.store.message(OWNER, 'user', 'напиши @recipient_test привет', 203, sender_id=OWNER)
+        self.store.message(OWNER, 'user', 'напиши @featfade привет', 203, sender_id=OWNER)
         self.store.message(10, 'user', TEXT, 202, sender_id=10)
         self.rt.run_website = AsyncMock()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1:8790',

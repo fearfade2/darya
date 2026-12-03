@@ -1,4 +1,5 @@
 import tempfile
+import asyncio
 import json
 import unittest
 import time
@@ -8,11 +9,112 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from app.ai import Model
-from app.store import Store
+from app.ai import Model, ModelUnavailable
+from app.store import Store, current_dialog
 
 
 class ModelRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_group_greeting_uses_current_style_without_old_history_or_tools(self):
+        group = -1000000000100
+        self.store.upsert_contact(group, 'Группа', kind='group')
+        self.store.update_settings({'persona': 'Пиши кратко и обращайся капитан.'})
+        token = current_dialog.set(self.store.dialog_scope(group, 10))
+        try:
+            self.store.message(group, 'user', 'Старая тема семидневной давности', 70, sender_id=10)
+            self.store.message(group, 'user', 'Даша привет', 80, sender_id=10, sender_name='Оля')
+            current = self.store.rows('SELECT id FROM messages WHERE telegram_id=80')[0]['id']
+            self.transport([self.answer('Привет, капитан!')])
+            execute = AsyncMock()
+            answer = await self.model.run(group, execute, current_from=current, current_to=current)
+            self.assertEqual(answer, 'Привет, капитан!')
+            payload = json.loads(self.calls[0].content)
+            self.assertNotIn('tools', payload)
+            self.assertIn('Пиши кратко и обращайся капитан.', json.dumps(payload, ensure_ascii=False))
+            self.assertNotIn('Старая тема семидневной давности', json.dumps(payload, ensure_ascii=False))
+            self.assertIn('Даша привет', payload['messages'][-1]['content'])
+            execute.assert_not_awaited()
+            self.assertEqual(len(self.calls), 1)
+        finally:
+            current_dialog.reset(token)
+
+    async def test_empty_group_greeting_is_a_transient_failure(self):
+        group = -1000000000100
+        self.store.upsert_contact(group, 'Группа', kind='group')
+        token = current_dialog.set(self.store.dialog_scope(group, 10))
+        try:
+            self.store.message(group, 'user', 'Даша привет', 80, sender_id=10)
+            self.transport([self.answer('')])
+            with self.assertRaises(ModelUnavailable):
+                await self.model.run(group, AsyncMock())
+        finally:
+            current_dialog.reset(token)
+
+    async def test_group_sticker_request_keeps_its_tools(self):
+        group = -1000000000100
+        self.store.upsert_contact(group, 'Группа', kind='group')
+        token = current_dialog.set(self.store.dialog_scope(group, 10))
+        try:
+            self.store.message(group, 'user', 'Даша пришли стикер', 80, sender_id=10)
+            self.transport([self.answer('Выбираю стикер')])
+            await self.model.run(group, AsyncMock())
+            self.assertIn('tools', json.loads(self.calls[0].content))
+        finally:
+            current_dialog.reset(token)
+
+    async def test_concurrent_requests_wait_instead_of_exceeding_provider_capacity(self):
+        release=asyncio.Event();two_started=asyncio.Event()
+        active=0;peak=0
+        async def handler(request):
+            nonlocal active,peak
+            self.calls.append(request)
+            active+=1;peak=max(peak,active)
+            if active==2:two_started.set()
+            try:
+                await release.wait()
+                return self.answer()
+            finally:active-=1
+        self.model.http=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        tasks=[asyncio.create_task(self.model.completion([])) for _ in range(8)]
+        try:
+            await asyncio.wait_for(two_started.wait(),2)
+            self.assertEqual(len(self.calls),2)
+            release.set()
+            self.assertEqual(len(await asyncio.gather(*tasks)),8)
+            self.assertEqual(peak,2)
+        finally:
+            release.set()
+            await asyncio.gather(*tasks,return_exceptions=True)
+
+    async def test_background_work_leaves_a_slot_for_chat_replies(self):
+        release=asyncio.Event();background_started=asyncio.Event();reply_started=asyncio.Event()
+        async def handler(request):
+            self.calls.append(request)
+            background=json.loads(request.content)['messages'][0]['content']=='background'
+            (background_started if background else reply_started).set()
+            await release.wait()
+            return self.answer()
+        self.model.http=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        tasks=[asyncio.create_task(self.model.completion([{'role':'user','content':'background'}],background=True)) for _ in range(4)]
+        try:
+            await asyncio.wait_for(background_started.wait(),2)
+            tasks.append(asyncio.create_task(self.model.completion([{'role':'user','content':'reply'}])))
+            await asyncio.wait_for(reply_started.wait(),2)
+            self.assertEqual(len(self.calls),2)
+        finally:
+            release.set()
+            await asyncio.gather(*tasks,return_exceptions=True)
+
+    async def test_cancelling_a_queued_request_never_sends_it_or_leaks_capacity(self):
+        self.transport([self.answer()])
+        await self.model.request_slots.acquire();await self.model.request_slots.acquire()
+        task=asyncio.create_task(self.model.completion([{'role':'user','content':'cancelled'}]))
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):await task
+        self.model.request_slots.release();self.model.request_slots.release()
+        self.assertEqual(self.calls,[])
+        self.assertEqual((await self.model.completion([]))['content'],'Привет')
+
     async def asyncSetUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.store=Store(Path(self.tmp.name));self.store.update_secrets({'ai_key':'test-key'})

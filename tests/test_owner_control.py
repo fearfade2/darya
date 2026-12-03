@@ -25,8 +25,8 @@ from app.control import CONTROL_FIELDS
 from app.control import normalize_actions
 from app.behavior import chunks
 
-OWNER = 1000000001
-WRONG_ID = 1000000002
+OWNER = 8755983295
+WRONG_ID = 8984172928
 
 
 def photo_bytes():
@@ -54,6 +54,17 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
         data=json.loads(call.args[0][1]['content'])
         self.assertEqual(data['request'],'найди, какая погода в Саратове')
         self.assertEqual(data['research'][0]['result'],evidence)
+
+    async def test_owner_history_search_sends_only_matching_words(self):
+        self.request(telegram_id=891, text='Лишние личные подробности, мне 13 лет.')
+        self.request(telegram_id=892, text='где я говорил что мне 13')
+        self.request(telegram_id=893, text='где я говорил что мне 13')
+        self.rt.model.plan_owner.return_value = [{'name': 'search_history', 'args': {'query': 'мне 13'}}]
+        await self.rt.reply(OWNER, telegram_id=893)
+        response = self.rt.telegram.send.call_args.args[1]
+        self.assertEqual(response, 'Нашла в одном из твоих прошлых сообщений фразу «мне 13».')
+        rows = await self.rt.action(OWNER, 893, 'search_history', {'query': 'мне 13'})
+        self.assertEqual([row['text'] for row in rows], ['мне 13'])
 
     async def test_telegram_research_aliases_all_prepare_text_answers(self):
         evidence={'url':'https://example.org/article','title':'Статья','text':'Подтверждённый факт.'}
@@ -141,7 +152,7 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
         self.rt.media.assert_called_once()
 
     async def test_invalid_later_arguments_cannot_send_an_earlier_message(self):
-        actions=[{'name':'send_message_to','args':{'recipient':'@recipient_test','text':'привет'}},
+        actions=[{'name':'send_message_to','args':{'recipient':'@featfade','text':'привет'}},
                  {'name':'configure_darya','args':{'settings':{'typing_cps':'wrong'}}}]
         with self.assertRaises(ValueError):await self.rt.control.execute_plan(OWNER,1,actions)
         self.rt.telegram.send.assert_not_awaited()
@@ -211,7 +222,7 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
         for contact_id in (OWNER, WRONG_ID, 10, 20):
             self.store.upsert_contact(contact_id, str(contact_id))
         self.store.upsert_contact(-100, 'Группа', kind='group')
-        self.store.update_settings({'owner_id': OWNER, 'enabled': True, 'natural_enabled': False, 'min_interval': 0, 'burst_window': 0.01})
+        self.store.update_settings({'enabled': True, 'natural_enabled': False, 'min_interval': 0, 'burst_window': 0.01})
         self.store.update_secrets({'ai_key': 'test'})
         self.rt = Runtime(self.store)
         self.rt.model.plan_owner = AsyncMock(return_value=[])
@@ -406,7 +417,7 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
         self.rt.telegram.set_profile_photo.assert_not_awaited()
 
     async def test_send_to_other_contact_is_once_even_with_alias_or_reworded_retry(self):
-        result = await self.act('send_message_to', {'recipient': '@recipient_test', 'text': 'привет'})
+        result = await self.act('send_message_to', {'recipient': '@featfade', 'text': 'привет'})
         retry = await self.act('send_message_to', {'recipient': '10', 'text': 'Привет!'})
         self.assertTrue(result['sent'])
         self.assertTrue(retry['already_completed'])
@@ -418,9 +429,9 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_send_result_is_durable_and_never_automatically_repeated(self):
         self.rt.telegram.send.side_effect = ConnectionError('private details')
         with self.assertRaisesRegex(ValueError, 'не подтвердил'):
-            await self.act('send_message_to', {'recipient': '@recipient_test', 'text': 'привет'})
+            await self.act('send_message_to', {'recipient': '@featfade', 'text': 'привет'})
         with self.assertRaisesRegex(ValueError, 'не повторяю'):
-            await self.act('send_message_to', {'recipient': '@recipient_test', 'text': 'привет!'})
+            await self.act('send_message_to', {'recipient': '@featfade', 'text': 'привет!'})
         self.rt.telegram.send.assert_awaited_once()
         await self.rt.stop()
         self.store.close()
@@ -430,22 +441,22 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
         self.rt.telegram.resolve = AsyncMock(return_value=self.store.contact(10))
         self.rt.telegram.send = AsyncMock()
         with self.assertRaises(ValueError):
-            await self.act('send_message_to', {'recipient': '@recipient_test', 'text': 'привет'})
+            await self.act('send_message_to', {'recipient': '@featfade', 'text': 'привет'})
         self.rt.telegram.send.assert_not_awaited()
 
     async def test_owner_send_works_when_paused_but_respects_disabled_recipient(self):
         self.store.update_settings({'enabled': False})
-        await self.act('send_message_to', {'recipient': '@recipient_test', 'text': 'привет'})
+        await self.act('send_message_to', {'recipient': '@featfade', 'text': 'привет'})
         self.rt.telegram.send.assert_awaited_once()
         self.request(telegram_id=2)
         self.store.execute('UPDATE contacts SET enabled=0 WHERE id=10')
         with self.assertRaisesRegex(ValueError, 'отключена'):
-            await self.act('send_message_to', {'recipient': '@recipient_test', 'text': 'снова'}, telegram_id=2)
+            await self.act('send_message_to', {'recipient': '@featfade', 'text': 'снова'}, telegram_id=2)
         self.assertEqual(self.rt.telegram.send.await_count, 1)
 
     async def test_send_requires_real_recipient_and_nonempty_text(self):
-        for args in ({'recipient': 'https://t.me/recipient_test', 'text': 'hello'}, {'recipient': '@recipient_test', 'text': '  '},
-                     {'recipient': '@recipient_test', 'text': 'x' * 4001}, {'recipient': '@recipient_test', 'text': 'hi', 'path': '/tmp/a'}):
+        for args in ({'recipient': 'https://t.me/featfade', 'text': 'hello'}, {'recipient': '@featfade', 'text': '  '},
+                     {'recipient': '@featfade', 'text': 'x' * 4001}, {'recipient': '@featfade', 'text': 'hi', 'path': '/tmp/a'}):
             with self.assertRaises(ValueError):
                 await self.act('send_message_to', args)
         self.rt.telegram.send.assert_not_awaited()
@@ -454,14 +465,14 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
         self.store.execute('INSERT INTO contact_blocks VALUES (?,?,?,?,?,?,?)',
                            (10, 'blocked', 'harassment', 10, 1, 0, 0))
         with self.assertRaisesRegex(ValueError, 'Собеседник заблокирован'):
-            await self.act('send_message_to', {'recipient': '@recipient_test', 'text': 'привет'})
+            await self.act('send_message_to', {'recipient': '@featfade', 'text': 'привет'})
         self.rt.telegram.send.assert_not_awaited()
         self.assertFalse(self.store.rows('SELECT * FROM owner_actions'))
 
     async def test_owner_action_preserves_validation_error_without_claiming_delivery(self):
         self.rt.telegram.send.side_effect = ValueError('Собеседник заблокирован; отправка остановлена')
         with self.assertRaisesRegex(ValueError, 'Собеседник заблокирован'):
-            await self.act('send_message_to', {'recipient': '@recipient_test', 'text': 'привет'})
+            await self.act('send_message_to', {'recipient': '@featfade', 'text': 'привет'})
         action = self.store.rows('SELECT * FROM owner_actions')[0]
         self.assertEqual(action['status'], 'uncertain')
         self.assertIn('Собеседник заблокирован', json.loads(action['result'])['error'])
@@ -515,16 +526,16 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
     async def test_direct_send_from_chat_needs_no_model_or_native_tools(self):
         self.rt.model.run = AsyncMock()
         self.rt.model.plan_owner = AsyncMock()
-        self.rt.receive(OWNER, 'напиши ему @recipient_test привет', 2, sender_id=OWNER)
+        self.rt.receive(OWNER, 'напиши ему @featfade привет', 2, sender_id=OWNER)
         await asyncio.gather(*list(self.rt.work))
         self.rt.model.run.assert_not_awaited()
         self.rt.model.plan_owner.assert_not_awaited()
         self.assertEqual(self.rt.telegram.send.call_args_list[0].args, (10, 'привет'))
-        self.assertEqual(self.rt.telegram.send.call_args_list[1].args, (OWNER, 'Отправила @recipient_test.'))
+        self.assertEqual(self.rt.telegram.send.call_args_list[1].args, (OWNER, 'Отправила @featfade.'))
 
     async def test_example_does_not_execute_a_command_and_conversation_has_no_owner_tools(self):
         self.rt.model.run = AsyncMock(return_value='Да, по твоей команде')
-        self.rt.receive(OWNER, 'Например, если я скажу «напиши @recipient_test привет», ты сможешь?', 2, sender_id=OWNER)
+        self.rt.receive(OWNER, 'Например, если я скажу «напиши @featfade привет», ты сможешь?', 2, sender_id=OWNER)
         await asyncio.gather(*list(self.rt.work))
         self.rt.telegram.resolve.assert_not_awaited()
         self.assertFalse(self.rt.model.run.call_args.kwargs['owner_context']['allow_tools'])
@@ -540,7 +551,7 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unsupported_plan_is_rejected_before_any_side_effect(self):
         self.request(telegram_id=2)
-        actions = [{'name': 'send_message_to', 'args': {'recipient': '@recipient_test', 'text': 'привет'}},
+        actions = [{'name': 'send_message_to', 'args': {'recipient': '@featfade', 'text': 'привет'}},
                    {'name': 'bash', 'args': {'command': 'something'}}]
         with self.assertRaises(ValueError):
             await self.rt.control.execute_plan(OWNER, 2, actions)
@@ -625,7 +636,10 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def action(*args):
             yield
-        telegram.client = SimpleNamespace(action=Mock(side_effect=action), send_message=AsyncMock(return_value=SimpleNamespace(id=99)))
+        telegram.client = AsyncMock(return_value=types.UpdateShortSentMessage(
+            99, 1, 1, datetime.now(timezone.utc), out=True))
+        telegram.client.action = Mock(side_effect=action)
+        telegram.client.get_input_entity.return_value = types.InputPeerUser(10, 123)
         self.store.update_settings({'natural_enabled': False, 'typing_enabled': True, 'typing_cps': 10,
                                    'typing_min_seconds': 0, 'typing_max_seconds': 30,
                                    'typing_variation_min': 1, 'typing_variation_max': 1, 'typing_pause_enabled': False})
@@ -652,19 +666,19 @@ class OwnerControlTests(unittest.IsolatedAsyncioTestCase):
     async def test_contact_config_is_private_owner_only_and_does_not_message_contact(self):
         self.store.execute('UPDATE contacts SET proactive=1 WHERE id=10')
         task_id = self.store.schedule(10, 'Завтра', 9999999999)
-        result = await self.act('configure_contact', {'recipient': '@recipient_test', 'settings': {'proactive': False, 'notes': 'Любит котов'}})
+        result = await self.act('configure_contact', {'recipient': '@featfade', 'settings': {'proactive': False, 'notes': 'Любит котов'}})
         self.assertEqual(result['updated']['notes'], 'Любит котов')
         self.assertFalse(self.store.contact(10)['proactive'])
         self.assertEqual(self.store.rows('SELECT status FROM tasks WHERE id=?', (task_id,))[0]['status'], 'cancelled')
         self.rt.telegram.send.assert_not_awaited()
         self.request(WRONG_ID)
         with self.assertRaises(ValueError):
-            await self.act('configure_contact', {'recipient': '@recipient_test', 'settings': {'enabled': False}}, contact_id=WRONG_ID)
+            await self.act('configure_contact', {'recipient': '@featfade', 'settings': {'enabled': False}}, contact_id=WRONG_ID)
 
     async def test_invalid_contact_change_preserves_all_previous_values(self):
         before = self.store.contact(10)
         with self.assertRaises(ValueError):
-            await self.act('configure_contact', {'recipient': '@recipient_test', 'settings': {'enabled': False, 'birthday': '2000-99-99'}})
+            await self.act('configure_contact', {'recipient': '@featfade', 'settings': {'enabled': False, 'birthday': '2000-99-99'}})
         self.assertEqual(self.store.contact(10), before)
 
     async def test_memory_switch_preserves_saved_facts_and_stops_new_memory(self):

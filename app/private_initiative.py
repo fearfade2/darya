@@ -60,7 +60,7 @@ class PrivateInitiative:
             reason = 'Предыдущее обращение не подтверждено; ждёт ответа человека'
         elif len(unanswered) >= s['private_initiative_max_unanswered']:
             reason = 'Ждёт ответа на предыдущие обращения'
-        elif used >= s['private_initiative_daily_limit']:
+        elif s['private_initiative_daily_limit'] and used >= s['private_initiative_daily_limit']:
             reason = 'Дневной лимит инициативы для этого человека'
         elif actions and max(a['dispatched'] for a in actions)+s['private_initiative_min_minutes']*60 > time.time():
             reason = 'Пауза после предыдущего обращения'

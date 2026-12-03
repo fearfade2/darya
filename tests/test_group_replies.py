@@ -47,6 +47,12 @@ class GroupReplyParsingTests(unittest.TestCase):
 
 
 class GroupReplyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_greeting_passes_to_conversation_without_command_planning(self):
+        self.rt.model.completion.side_effect = ValueError('Provider unavailable')
+        self.assertFalse(await self.handle(self.event('Даша привет', reply_user=None)))
+        self.rt.model.completion.assert_not_awaited()
+        self.tg.send.assert_not_awaited()
+
     asyncTearDown = fixtures.GroupAdminTests.asyncTearDown
     entity = fixtures.GroupAdminTests.entity
     rpc = fixtures.GroupAdminTests.rpc

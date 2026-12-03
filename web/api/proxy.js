@@ -1,23 +1,16 @@
+const primary = 'https://8790-agq2pkibmx77e7svypqdtkt2je.instabox.tech';
+
 module.exports = async function proxy(req, res) {
   const requestURL = new URL(req.url, 'http://local');
   const route = typeof req.query?.route === 'string' ? req.query.route : '';
   const path = requestURL.pathname === '/api/proxy' && route ? '/api/' + route : requestURL.pathname;
   if (!path.startsWith('/api/')) return res.status(404).end();
   if (path.split('/').some(part => part === '.' || part === '..')) return res.status(400).end();
-  let primary;
+  let backend = primary;
   try {
-    const url = new URL(process.env.ALISA_PRIMARY_BACKEND_URL);
-    if (url.protocol === 'https:' && !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash) {
-      primary = url.origin;
-    }
-  } catch {}
-  let backend = process.env.ALISA_BACKEND_URL;
-  if (primary) {
-    try {
-      const health = await fetch(primary + '/api/health', {signal: AbortSignal.timeout(2500), redirect:'manual'});
-      if (health.status === 200) backend = primary;
-    } catch {}
-  }
+    const health = await fetch(primary + '/api/health', {signal: AbortSignal.timeout(2500), redirect:'manual'});
+    if (health.status !== 200) backend = process.env.ALISA_BACKEND_URL;
+  } catch {backend = process.env.ALISA_BACKEND_URL;}
   if (!backend || !/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(backend) && backend !== primary) {
     return res.status(503).json({detail:'Сервер пока не отвечает. Повтори через минуту'});
   }

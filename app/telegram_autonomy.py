@@ -179,7 +179,7 @@ class TelegramAutonomy:
         result=self.parse(await self.runtime.model.completion([{'role':'system','content':prompt},
             {'role':'user','content':json.dumps({'contacts':contacts,'discoveries':discoveries,
                 'categories':{k.removeprefix('telegram_autonomy_'):v for k,v in s.items() if k.startswith('telegram_autonomy_') and type(v) is bool},
-                'recent_actions':recent},ensure_ascii=False)}],with_tools=False,max_tokens=350))
+                'recent_actions':recent},ensure_ascii=False)}],with_tools=False,max_tokens=350,background=True))
         if set(result)-{'focus_id','reason'} or not isinstance(result.get('reason',''),str): raise ValueError('Неверный выбор занятия')
         focus=result.get('focus_id')
         if focus is None: return None,result.get('reason','')[:400]
@@ -282,7 +282,7 @@ class TelegramAutonomy:
                 if incoming:
                     data={'action':'accept_call','recipient':str(focus),'mode':s['call_mode']}
                 else:
-                    data=self.parse(await self.runtime.model.completion(dialogue,with_tools=False,max_tokens=1700))
+                    data=self.parse(await self.runtime.model.completion(dialogue,with_tools=False,max_tokens=1700,background=True))
                     if data=={'done':True}: break
                 try:
                     op=TelegramAction.model_validate(data).checked()

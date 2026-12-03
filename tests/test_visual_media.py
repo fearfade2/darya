@@ -134,6 +134,14 @@ class VisualMediaTests(unittest.IsolatedAsyncioTestCase):
         telegram.client.download_media.assert_not_awaited()
         self.assertEqual(receive.call_args.kwargs['image_path'],'')
 
+    async def test_unintelligible_voice_reaches_the_reply_with_an_explicit_status(self):
+        telegram, event, receive = self.event(b'voice', 'audio/ogg', [types.DocumentAttributeAudio(3, voice=True)])
+        telegram.voice_engine = SimpleNamespace(transcribe_note=AsyncMock(return_value=''))
+        await telegram.on_message(event)
+        telegram.voice_engine.transcribe_note.assert_awaited_once_with(b'voice', 'ru')
+        self.assertIn('Не удалось разобрать речь', receive.call_args.args[1])
+        self.assertEqual(receive.call_args.kwargs['kind'], 'voice')
+
     async def test_invalid_tgs_and_external_assets_are_rejected(self):
         for raw in (b'not tgs',gzip.compress(b'{}'),gzip.compress(json.dumps({'w':128,'h':128,'assets':[{'p':'secret.png','u':'/etc/'}]}).encode())):
             with self.subTest(raw=raw):

@@ -13,6 +13,7 @@ from .authority import authorized
 from .group_conversation import topic_id as message_topic
 from .groups import group_entity
 from .privacy import redact_locations
+from .telegram_account import profile_music_text
 
 
 DELETED_ACTIONS = {'kick_deleted_accounts', 'auto_kick_deleted_accounts'}
@@ -153,8 +154,7 @@ async def member_info(runtime,chat,op,guard,*,reply=None,topic_id=0,before_id=No
         if not current_member:
             text+='\nСейчас этот аккаунт уже не состоит в группе.'
             return {'text':text,'user_id':user.id,'member_info':True,'current_member':False}
-        # Only public biography is returned; no phone, birthday, personal chats,
-        # contact-specific status, or account configuration enters group output.
+        # Restrict group output to public member information.
         if user.access_hash is None and not getattr(user,'is_self',False):
             return {'text':text,'user_id':user.id,'member_info':True}
         try:
@@ -164,6 +164,8 @@ async def member_info(runtime,chat,op,guard,*,reply=None,topic_id=0,before_id=No
             if bio:text+='\nБио: '+bio[:500]
         except (errors.RPCError,TimeoutError):
             check()
+        if op.include_music:
+            text += '\n' + profile_music_text(await runtime.account.profile_music(user, check))
         return {'text':text,'user_id':user.id,'member_info':True}
 
 

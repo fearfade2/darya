@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from app.api import app
 
-OWNER = 1000000001
+OWNER = 8755983295
 STYLE = 'Текущий характер: пиши коротко, игриво, называй собеседника котик и говори «прывет».'
 
 
@@ -29,7 +29,7 @@ class CharacterContextTests(unittest.IsolatedAsyncioTestCase):
         password = (Path(self.tmp.name)/'first-login.txt').read_text().splitlines()[1]
         response = await self.client.post('/api/login',json={'password':password})
         self.assertEqual(response.status_code,200)
-        self.db.update_settings({'owner_id':OWNER,'persona':STYLE,'reply_instructions':'Без эмодзи'})
+        self.db.update_settings({'persona':STYLE,'reply_instructions':'Без эмодзи'})
 
     async def asyncTearDown(self):
         await self.client.aclose()

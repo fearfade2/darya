@@ -6,6 +6,8 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+from telethon import errors
+
 from app.group_initiative import GroupInitiative
 from app.runtime import Runtime
 from app.store import Store
@@ -21,7 +23,7 @@ class GroupInitiativeTests(unittest.IsolatedAsyncioTestCase):
         self.clock = patch('app.group_initiative.time.time', lambda: self.now)
         self.clock.start()
         self.db = Store(Path(self.tmp.name))
-        self.db.update_settings({'timezone': 'Europe/Moscow', 'enabled': True, 'group_enabled': True, 'proactive_enabled': True,
+        self.db.update_settings({'enabled': True, 'group_enabled': True, 'proactive_enabled': True,
                                  'typing_enabled': False, 'natural_enabled': False, 'min_interval': 0})
         self.db.update_secrets({'ai_key': 'test-key'})
         self.rt = Runtime(self.db)
@@ -119,6 +121,23 @@ class GroupInitiativeTests(unittest.IsolatedAsyncioTestCase):
         self.db.execute('UPDATE contacts SET proactive=0 WHERE id=?', (CHAT,))
         self.assertFalse(await self.initiative.consider(CHAT))
         self.rt.model.completion.assert_not_awaited()
+
+    async def test_forbidden_initiative_does_not_delay_direct_replies_for_half_an_hour(self):
+        self.tg.send.side_effect = errors.UserBannedInChannelError(None)
+        self.assertFalse(await self.initiative.consider(CHAT))
+        self.assertEqual(self.rt.write_forbidden_until[CHAT], self.now + 30)
+
+    async def test_expired_send_pause_checks_rights_before_generating_an_initiative(self):
+        self.rt.write_forbidden_until[CHAT] = self.now - 1
+        self.tg.group_write_permissions = AsyncMock(return_value={'can_send_text': False})
+        self.assertFalse(await self.initiative.consider(CHAT))
+        self.rt.model.completion.assert_not_awaited()
+        self.tg.send.assert_not_awaited()
+        self.now += 31
+        self.tg.group_write_permissions.return_value = {'can_send_text': True}
+        self.assertTrue(await self.initiative.consider(CHAT))
+        self.assertNotIn(CHAT, self.rt.write_forbidden_until)
+        self.tg.send.assert_awaited_once()
 
     async def test_group_must_already_have_participation_and_recent_humans(self):
         self.db.execute('DELETE FROM group_messages WHERE outgoing=1')

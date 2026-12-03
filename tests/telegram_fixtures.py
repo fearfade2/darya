@@ -11,7 +11,7 @@ from telethon import types, utils
 from app.runtime import Runtime
 from app.store import Store
 
-OWNER=1000000001
+OWNER=8755983295
 SELF=90
 GROUP=-1000000000100
 NOW=datetime.now(timezone.utc)
@@ -25,7 +25,7 @@ def document(id=123,kind='sticker'):
 
 def message(id=500,doc=None,chat=10,sender=20,out=False,text=''):
     peer=types.PeerChannel(100) if chat==GROUP else types.PeerUser(chat)
-    return types.Message(id,peer,NOW,text,out=out,from_id=types.PeerUser(sender),
+    return types.Message(id,peer,datetime.now(timezone.utc),text,out=out,from_id=types.PeerUser(sender),
                          media=types.MessageMediaDocument(document=doc) if doc else None)
 
 
@@ -37,7 +37,7 @@ class TelegramFixture(unittest.IsolatedAsyncioTestCase):
             self.store.upsert_contact(id,name,username)
         self.store.upsert_contact(GROUP,'Группа','group_test','group')
         self.store.execute('UPDATE contacts SET proactive=1')
-        self.store.update_settings({'owner_id':OWNER,'enabled':True,'quiet_start':0,'quiet_end':0,'timezone':'UTC',
+        self.store.update_settings({'enabled':True,'quiet_start':0,'quiet_end':0,'timezone':'UTC',
             'natural_enabled':False,'typing_enabled':False,'min_interval':0})
         self.store.update_secrets({'ai_key':'test'})
         self.rt=Runtime(self.store)

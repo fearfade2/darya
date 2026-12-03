@@ -1,24 +1,43 @@
-"""Local speech recognition/synthesis. Audio and transcripts stay in call memory."""
+"""Local speech recognition and synthesis for calls and voice messages."""
 from __future__ import annotations
 
 import asyncio
 import gc
 import json
 import re
+import subprocess
 import threading
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
 
+MAX_VOICE_BYTES = 12 * 1024 * 1024
+MAX_VOICE_SECONDS = 300
+
+
 class CallUnavailable(ValueError):
     pass
+
+
+def decode_voice_note(raw):
+    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_VOICE_BYTES:
+        raise CallUnavailable('Голосовое должно быть до 12 МБ')
+    result = subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-protocol_whitelist', 'pipe',
+        '-i', 'pipe:0', '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-t', str(MAX_VOICE_SECONDS + 1),
+        '-f', 's16le', 'pipe:1'], input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+    if result.returncode or not result.stdout:
+        raise CallUnavailable('Не удалось прочитать звук голосового сообщения')
+    if len(result.stdout) > MAX_VOICE_SECONDS * 32000:
+        raise CallUnavailable('Голосовое должно быть не длиннее 5 минут')
+    return result.stdout
 
 
 class VoiceEngine:
     def __init__(self, directory: Path):
         self.root = directory / 'voice-models'
         self.whisper = None
+        self.note_whisper = None
         self.tts = None
         self.speaker = 'xenia'
         self.lock = threading.Lock()
@@ -29,13 +48,16 @@ class VoiceEngine:
         if not all((self.root / name).is_file() for name in files):
             raise CallUnavailable('Голосовые модели ещё не установлены на сервере')
 
+    @staticmethod
+    def load_whisper(path):
+        from faster_whisper import WhisperModel
+        return WhisperModel(str(path), device='cpu', compute_type='int8',
+                            cpu_threads=2, num_workers=1, local_files_only=True)
+
     def load(self, recognition=True, synthesis=False):
         self.check()
         if recognition and self.whisper is None:
-            from faster_whisper import WhisperModel
-            self.whisper = WhisperModel(str(self.root / 'whisper-base'), device='cpu',
-                                        compute_type='int8', cpu_threads=2, num_workers=1,
-                                        local_files_only=True)
+            self.whisper = self.load_whisper(self.root / 'whisper-base')
         if synthesis and self.tts is None:
             import torch
             torch.set_num_threads(2)
@@ -49,20 +71,34 @@ class VoiceEngine:
     async def prepare(self):
         await asyncio.to_thread(self._prepare)
 
-    def _transcribe(self, pcm, language):
+    def _prepare_synthesis(self):
+        with self.lock:
+            self.load(recognition=False, synthesis=True)
+
+    async def prepare_synthesis(self):
+        await asyncio.to_thread(self._prepare_synthesis)
+
+    def _transcribe(self, pcm, language, *, note=False):
         import numpy as np
         with self.lock:
-            self.load()
+            small = self.root / 'whisper-small'
+            if note and (small / 'model.bin').is_file():
+                if self.note_whisper is None:
+                    self.note_whisper = self.load_whisper(small)
+                engine = self.note_whisper
+            else:
+                self.load()
+                engine = self.whisper
             samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768.0
-            segments, _ = self.whisper.transcribe(samples, language=None if language == 'auto' else language,
-                beam_size=1, vad_filter=True, condition_on_previous_text=False,
+            segments, _ = engine.transcribe(samples, language=None if language == 'auto' else language,
+                beam_size=5 if note else 1, vad_filter=True, condition_on_previous_text=False,
                 no_speech_threshold=0.65, hallucination_silence_threshold=1)
             return ' '.join(s.text.strip() for s in segments if s.avg_logprob >= -1.0).strip()[:3000]
 
     def _release(self):
         with self.lock:
-            loaded = self.whisper is not None or self.tts is not None
-            self.whisper = self.tts = None
+            loaded = any(model is not None for model in (self.whisper, self.note_whisper, self.tts))
+            self.whisper = self.note_whisper = self.tts = None
             if loaded:
                 gc.collect()
                 # Return freed native inference arenas to Linux when supported.
@@ -79,6 +115,10 @@ class VoiceEngine:
 
     async def transcribe(self, pcm, language='ru'):
         return await asyncio.to_thread(self._transcribe, pcm, language)
+
+    async def transcribe_note(self, raw, language='ru'):
+        pcm = await asyncio.to_thread(decode_voice_note, raw)
+        return await asyncio.to_thread(self._transcribe, pcm, language, note=True)
 
     def _synthesize(self, text, speed, volume, max_seconds):
         import numpy as np

@@ -13,14 +13,13 @@ from app.runtime import Runtime
 from app.store import Store
 from app.voice_messages import format_request, reply_format, spoken_text, voice_note
 
-OWNER = 1000000001
+OWNER = 8755983295
 
 
 class FormatTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name))
-        self.store.update_settings({'owner_id': OWNER})
         for id in [10,20,OWNER]:self.store.upsert_contact(id,str(id))
         self.store.upsert_contact(-100,'group',kind='group')
 
@@ -123,7 +122,7 @@ class VoiceReplyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.store=Store(Path(self.tmp.name))
         for id in [10,20,OWNER]:self.store.upsert_contact(id,str(id))
-        self.store.update_settings({'owner_id':OWNER,'enabled':True,'natural_enabled':False,'min_interval':0,'typing_enabled':False,'online_during_reply':False})
+        self.store.update_settings({'enabled':True,'natural_enabled':False,'min_interval':0,'typing_enabled':False,'online_during_reply':False})
         self.rt=Runtime(self.store)
         self.rt.telegram.ready=Mock(return_value=True)
         self.rt.telegram.send=AsyncMock(return_value=1000)

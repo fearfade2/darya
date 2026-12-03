@@ -12,7 +12,7 @@ from app.groups import parse_navigation_command
 from tests import test_group_admin as fixtures
 
 OWNER, SELF, CHAT = fixtures.OWNER, fixtures.SELF, fixtures.CHAT
-LINK='https://t.me/+FixtureInvite1234'
+LINK='https://t.me/+LcsaO9PIUDI1NGJk'
 
 
 class NavigationParsingTests(unittest.TestCase):
@@ -112,7 +112,7 @@ class GroupNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.handle(event))
         requests=[call.args[0] for call in self.client.await_args_list]
         self.assertEqual([type(r) for r in requests],[functions.messages.CheckChatInviteRequest,functions.messages.ImportChatInviteRequest])
-        self.assertEqual(requests[1].hash,'FixtureInvite1234')
+        self.assertEqual(requests[1].hash,'LcsaO9PIUDI1NGJk')
         self.client.get_permissions.assert_not_awaited()
         self.rt.model.completion.assert_not_awaited()
         self.assertIn('Вступила в группу',self.client.send_message.call_args.args[1])

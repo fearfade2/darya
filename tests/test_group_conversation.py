@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import time
@@ -7,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
-from telethon import types
+from telethon import functions, types
 
 from app.dialogs import current_dialog
 from app.runtime import Runtime
@@ -16,7 +17,7 @@ from app.group_conversation import service_error_reply
 
 CHAT=-1000000000123
 SELF=50
-OWNER=1000000001
+OWNER=8755983295
 
 
 class GroupConversationTests(unittest.IsolatedAsyncioTestCase):
@@ -28,7 +29,7 @@ class GroupConversationTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.db=Store(Path(self.tmp.name))
-        self.db.update_settings({'owner_id':OWNER,'enabled':True,'group_enabled':True,'typing_enabled':False,
+        self.db.update_settings({'enabled':True,'group_enabled':True,'typing_enabled':False,
                                  'natural_enabled':False,'online_during_reply':False,'min_interval':0})
         self.rt=Runtime(self.db);self.tg=self.rt.telegram;self.tg.account_id=SELF
         self.tg.ready=Mock(return_value=True);self.tg.client=AsyncMock()
@@ -75,6 +76,96 @@ class GroupConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.tg.on_message(self.event(1,'Даша, привет'))
         self.tg.receive.assert_called_once();self.rt.model.completion.assert_not_awaited()
 
+    async def test_music_from_inline_bot_reaches_the_current_turn_and_the_reply_chain(self):
+        from app.group_conversation import group_turn
+        event = self.event(4, '', reply=3)
+        event.message.via_bot_id = 1000
+        event.message.media = types.MessageMediaDocument(document=types.Document(
+            123, 456, b'reference', event.message.date, 'audio/mpeg', 140, 1,
+            [types.DocumentAttributeAudio(77, title='Название трека', performer='Группа')]))
+        await self.tg.on_message(event)
+        self.tg.receive.assert_called_once()
+        self.assertIn('Название трека', self.tg.receive.call_args.args[1])
+        self.assertIn('"duration_seconds": 77', self.tg.receive.call_args.args[1])
+        self.assertEqual(self.tg.receive.call_args.kwargs['kind'], 'audio')
+        self.assertTrue(self.tg.receive.call_args.kwargs['forwarded'])
+        self.tg.client.download_media.assert_not_awaited()
+        self.db.execute('UPDATE group_messages SET text=? WHERE chat_id=? AND telegram_id=?',
+                        ('[Вложение или событие группы]', CHAT, 4))
+        question = self.event(5, 'Даша, что за трек?', sender=20, reply=4)
+        question.get_reply_message.return_value = event.message
+        await self.tg.on_message(question)
+        chain = group_turn(self.db, CHAT, 20, 5)['reply_chains'][0]['messages']
+        self.assertTrue(any(item['id'] == 4 and 'Название трека' in item['text'] and item['forwarded']
+                            for item in chain))
+
+    async def test_voice_transcript_routes_a_spoken_address_and_survives_history_refresh(self):
+        self.db.update_settings({'group_auto_reply_enabled': False})
+        event = self.event(1, '')
+        event.message.media = types.MessageMediaDocument(document=types.Document(
+            123, 456, b'reference', event.message.date, 'audio/ogg', 140, 1,
+            [types.DocumentAttributeAudio(3, voice=True)]))
+        self.tg.client.download_media.return_value = b'voice'
+        self.tg.voice_engine.transcribe_note = AsyncMock(return_value='Даша, какая сегодня погода?')
+        await self.tg.on_message(event)
+        self.tg.receive.assert_called_once()
+        self.assertEqual(self.tg.receive.call_args.args, (CHAT, 'Даша, какая сегодня погода?', 1))
+        self.assertTrue(self.tg.receive.call_args.kwargs['group_direct'])
+        self.assertEqual(self.tg.receive.call_args.kwargs['kind'], 'voice')
+        self.rt.group_conversation.remember(CHAT, event.message)
+        self.assertEqual(self.db.group_history(CHAT)[0]['text'], 'Даша, какая сегодня погода?')
+
+    async def test_direct_question_restores_an_old_voice_in_the_reply_chain(self):
+        original = self.event(1, '')
+        original.message.media = types.MessageMediaDocument(document=types.Document(
+            123, 456, b'reference', original.message.date, 'audio/ogg', 140, 1,
+            [types.DocumentAttributeAudio(2, voice=True)]))
+        self.db.upsert_contact(CHAT, 'group', kind='group')
+        self.rt.group_conversation.remember(CHAT, original.message)
+        self.db.message(CHAT, 'user', '[Вложение: содержимое не распознано]', 1, sender_id=10)
+        event = self.event(2, 'Даша, что он сказал?', sender=20, reply=1)
+        event.get_reply_message.return_value = original.message
+        self.tg.voice_engine.transcribe_note = AsyncMock(return_value='Короткая реплика')
+        await self.tg.on_message(event)
+        self.tg.receive.assert_called_once()
+        self.assertEqual(self.db.group_chain(CHAT, 1, 1)[0]['text'], 'Короткая реплика')
+        self.assertEqual(self.db.history(CHAT)[0]['kind'], 'voice')
+
+    async def test_group_reply_waits_for_forwarded_voice_after_an_address(self):
+        self.db.update_settings({'group_auto_reply_enabled': False, 'group_burst_window': 0.02})
+        self.tg.receive = self.rt.receive
+        self.rt.reply = AsyncMock()
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def transcribe(*_):
+            started.set()
+            await finish.wait()
+            return 'Текст входящего голосового'
+
+        self.tg.voice_engine.transcribe_note = transcribe
+        await self.tg.on_message(self.event(1, 'Даша'))
+        event = self.event(2, '')
+        event.message.fwd_from = types.MessageFwdHeader(date=event.message.date)
+        event.message.media = types.MessageMediaDocument(document=types.Document(
+            123, 456, b'reference', event.message.date, 'audio/ogg', 140, 1,
+            [types.DocumentAttributeAudio(2, voice=True)]))
+        incoming = asyncio.create_task(self.tg.on_message(event))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.sleep(.05)
+            self.rt.reply.assert_not_awaited()
+        finally:
+            finish.set()
+            await incoming
+        for _ in range(20):
+            if self.rt.reply.await_count:
+                break
+            await asyncio.sleep(.01)
+        self.rt.reply.assert_awaited_once()
+        self.assertEqual(self.rt.reply.call_args.kwargs['telegram_id'], 2)
+        self.assertEqual([(r['text'], r['forwarded']) for r in self.db.history(CHAT)],
+                         [('Даша', 0), ('Текст входящего голосового', 1)])
+
     async def test_display_name_variants_count_as_direct_addresses_without_a_reply(self):
         for id,name in enumerate(('Дария','Daria'),1):
             with self.subTest(name=name):
@@ -85,7 +176,7 @@ class GroupConversationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_normal_reply_top_id_keeps_entire_group_context(self):
         self.db.upsert_contact(CHAT,'group',kind='group')
-        self.db.group_message(CHAT,5,'Я офицер',sender_id=20,sender_name='Офицер Ксививайдовичь',username='DelegateTest',topic_id=5)
+        self.db.group_message(CHAT,5,'Я офицер',sender_id=20,sender_name='Офицер Ксививайдовичь',username='NiIsson',topic_id=5)
         now=time.time()
         for topic,user,updated in [(0,10,now-2),(26,20,now-1)]:
             self.db.execute('INSERT INTO group_admin_context VALUES (?,?,?,?,?,?)',(CHAT,topic,OWNER,user,'mute',updated))
@@ -120,9 +211,9 @@ class GroupConversationTests(unittest.IsolatedAsyncioTestCase):
         self.db.upsert_contact(20,'PRIVATE_ALIAS')
         self.db.group_message(CHAT,1,'old',sender_id=30,sender_name='OLD_ALIAS')
         self.db.archive_contexts()
-        self.db.group_message(CHAT,2,'hi',sender_id=20,sender_name='Офицер',username='DelegateTest')
+        self.db.group_message(CHAT,2,'hi',sender_id=20,sender_name='Офицер',username='NiIsson')
         self.db.group_message(CHAT-1,3,'hi',sender_id=40,sender_name='OTHER_GROUP_ALIAS')
-        self.assertEqual(self.db.group_participants(CHAT),[{'user_id':20,'names':['Офицер'],'usernames':['DelegateTest']}])
+        self.assertEqual(self.db.group_participants(CHAT),[{'user_id':20,'names':['Офицер'],'usernames':['NiIsson']}])
 
     async def test_history_backfill_and_reply_chain_are_scoped_to_the_current_group(self):
         original=self.message(5,'забань @example',OWNER)
@@ -176,11 +267,46 @@ class GroupConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.tg.on_message(self.event(2,'Даша, привет'))
         self.tg.receive.assert_called_once()
 
-    async def test_blocked_sender_is_read_but_does_not_receive_an_automatic_reply(self):
-        self.db.execute('INSERT INTO contact_blocks VALUES (?,?,?,?,?,?,?)',(10,'blocked','insults',10,1,time.time(),time.time()))
-        await self.tg.on_message(self.event(2,'Почему ты молчишь?'))
-        self.assertTrue(self.db.group_history(CHAT))
-        self.tg.receive.assert_not_called();self.rt.model.completion.assert_not_awaited()
+    async def test_blocked_sender_can_receive_an_automatic_group_reply(self):
+        now = time.time()
+        self.db.execute('INSERT INTO contact_blocks VALUES (?,?,?,?,?,?,?)', (10, 'blocked', 'insults', 10, 1, now, now))
+        self.db.update_settings({'group_auto_reply_enabled': True, 'group_burst_window': 0})
+        self.tg.receive = self.rt.receive
+        self.tg.client.get_input_entity.return_value = types.InputPeerChannel(123, 456)
+        stamp = datetime.now(timezone.utc)
+        self.tg.client.return_value = types.UpdateShortSentMessage(3, 1, 1, stamp, out=True)
+        answer = 'Я здесь, давай поговорим.'
+        self.rt.model.completion.side_effect = [{'content': '{"reply":true}'}, {'content': answer}]
+
+        await self.tg.on_message(self.event(2, 'Почему ты молчишь?'))
+        await asyncio.wait_for(asyncio.gather(*self.rt.work), 10)
+
+        request = self.tg.client.call_args.args[0]
+        self.assertIsInstance(request, functions.messages.SendMessageRequest)
+        self.assertEqual(request.peer.channel_id, 123)
+        self.assertEqual(request.reply_to.reply_to_msg_id, 2)
+        self.assertEqual(request.message, answer)
+        self.assertTrue(self.db.user_blocked(10))
+
+    async def test_blocked_sender_can_address_darya_by_voice_when_group_auto_reply_is_off(self):
+        now = time.time()
+        self.db.execute('INSERT INTO contact_blocks VALUES (?,?,?,?,?,?,?)', (10, 'blocked', 'insults', 10, 1, now, now))
+        self.db.update_settings({'group_auto_reply_enabled': False})
+        await self.tg.on_message(self.event(2, 'Обычное сообщение в группе'))
+        self.tg.receive.assert_not_called()
+        event = self.event(3, '')
+        event.message.media = types.MessageMediaDocument(document=types.Document(
+            123, 456, b'reference', event.message.date, 'audio/ogg', 140, 1,
+            [types.DocumentAttributeAudio(3, voice=True)]))
+        self.tg.client.download_media.return_value = b'voice'
+        self.tg.voice_engine.transcribe_note = AsyncMock(return_value='Даша, какая сегодня погода?')
+
+        await self.tg.on_message(event)
+
+        self.tg.receive.assert_called_once()
+        self.assertEqual(self.tg.receive.call_args.args, (CHAT, 'Даша, какая сегодня погода?', 3))
+        self.assertTrue(self.tg.receive.call_args.kwargs['group_direct'])
+        self.assertEqual(self.tg.receive.call_args.kwargs['kind'], 'voice')
 
     async def test_invalid_decision_never_runs_tools_or_discards_group_context(self):
         self.rt.model.completion.return_value={'content':'{"reply":"true"}','tool_calls':[{'name':'ban'}]}

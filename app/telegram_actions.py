@@ -437,9 +437,14 @@ class TelegramActions:
         if a=='channel_info':
             if not isinstance(entity,types.Channel): raise ValueError('Выбери канал или супергруппу')
             result=await self.request(functions.channels.GetFullChannelRequest(utils.get_input_channel(entity)),guard); guard()
-            return {'id':chat_id,'title':entity.title,'username':entity.username or '',
+            details = {'id':chat_id,'title':entity.title,'username':entity.username or '',
                 'about':redact_locations(result.full_chat.about),'members':result.full_chat.participants_count,
                 'linked_chat_id':getattr(result.full_chat,'linked_chat_id',None),'broadcast':bool(entity.broadcast)}
+            if not entity.broadcast:
+                fresh = next((chat for chat in getattr(result, 'chats', []) if chat.id == entity.id), entity)
+                details['own_permissions'] = await self.telegram.group_write_permissions(chat_id, entity=fresh)
+                guard()
+            return details
         if a=='collect_media':
             messages=await asyncio.wait_for(self.telegram.client.get_messages(entity,limit=op.limit),20); guard()
             items=[item for m in messages if safe_message(m) and (item:=self.runtime.telegram_media.capture(m,chat_id))]
