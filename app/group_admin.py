@@ -24,6 +24,7 @@ from .telegram_account import parse_account_command, account_result_text
 from .authority import authorized, authority_text, parse_delegation, DELEGATION_ACTIONS
 from .direct_messages import parse_direct_message, pending_message, continue_message
 from .group_replies import parse_group_reply, reply_target
+from .group_api_search import parse_api_search, search_topic_apis
 from .group_join_requests import GroupJoinRequests, JOIN_ACTIONS, parse_join_command
 from .group_warnings import GroupWarnings, WARNING_ACTIONS, parse_warning_command
 from .group_members import GroupDeletedAccounts, DELETED_ACTIONS, parse_deleted_command, parse_member_question, member_info
@@ -616,6 +617,13 @@ class GroupAdmin:
         # when the command planner cannot reach its provider. Unknown commands
         # still use the semantic planner; pending parameters keep their path.
         plain=re.sub(r'^(?:(?:дарья|даша|даш|дашка|дашенька)[,\s]+)+','',text.strip(),flags=re.I)
+        names = alias_names(self.store.settings()['group_aliases'])
+        username = getattr(self.telegram, 'account_username', '')
+        if username:
+            names.add('@' + username.lstrip('@').casefold())
+        prefix = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+        search_text = re.sub(r'^(?:' + prefix + r')[,\s:]+', '', text.lstrip(), flags=re.I) if prefix else text
+        api_search = parse_api_search(search_text)
         conversational=(len(plain)==1 and not plain.isdigit() or
             re.fullmatch(r'[\W_]+',plain) or
             re.fullmatch(r'(?:[вп]?х[ах]+|ах[ах]+|л[о]+л)(?:[\s,.!]*(?:пиздец|бля|блять|капец|жесть|ору))?[\s.!]*',plain,re.I) or
@@ -630,7 +638,7 @@ class GroupAdmin:
             r'кикни|исключи|пригласи|вступи|выйди|прими|отклони|одобри|измени|поменяй|'
             r'назначь|сними|разреши|запрети|включи|выключи|отключи|отправь|напиши|'
             r'подключись|позвони|мониторь|следи|создай|поставь|сделай)\b',plain,re.I)
-        if (direct is None and parse_error is None and informational and not embedded_command
+        if (api_search is None and direct is None and parse_error is None and informational and not embedded_command
                 and not self.pending(event.chat_id,message_topic(event.message),sender.id)):
             # An ordinary question must reach conversation without a separate
             # command planner, Telegram permissions lookup or its outage reply.
@@ -650,6 +658,29 @@ class GroupAdmin:
         command_text = text
         reply = None
         try:
+            if api_search is not None:
+                scope = self.store.dialog_scope(event.chat_id, 0)
+                reset = self.store.rows('SELECT started FROM dialog_contexts WHERE contact_id=? AND sender_id=0',
+                                        (event.chat_id,))
+                async def find_api_posts():
+                    chat = group_entity(await event.get_chat())
+                    if utils.get_peer_id(chat) != event.chat_id:
+                        raise ValueError('Тема должна принадлежать этой группе')
+                    self.guard(owner_id, event.chat_id)
+                    try:
+                        async with asyncio.timeout(18):
+                            result = await search_topic_apis(self.telegram.client, chat, event.message,
+                                video=api_search[0], own_posts=api_search[1], account_id=self.telegram.account_id,
+                                since=reset[0]['started'] if reset else 0)
+                    except (TimeoutError, OSError, errors.RPCError):
+                        result = 'Не смогла прочитать историю этой темы в Telegram. Попробуй чуть позже.'
+                    self.guard(owner_id, event.chat_id)
+                    if not self.store.scope_active(scope) or not self.controller_event(event, sender):
+                        raise ValueError('Контекст темы или разрешение изменились')
+                    await self.answer(event, result)
+                    return {'searched': True}
+                await self.recorded(event.chat_id, event.id, 'topic-api-search', find_api_posts)
+                return True
             if parse_error:
                 raise parse_error
             day_cleanup = re.fullmatch(

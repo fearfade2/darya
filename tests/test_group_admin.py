@@ -21,6 +21,47 @@ CHAT=-1000000000123
 
 
 class GroupAdminTests(unittest.IsolatedAsyncioTestCase):
+    async def test_video_api_search_reads_only_current_topic_without_model(self):
+        self.chat.forum = True
+        command = self.event('даша найди тут апи для генерации видео', id=450)
+        command.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        original = self.message(70, 10, 'API для генерации видео')
+        original.entities = [types.MessageEntityTextUrl(0, 3, 'https://api.example.org/video?token=SECRET')]
+        unrelated = self.message(69, 10, 'API для текста https://api.text.example.org/v1')
+        other_topic = self.message(68, 10, 'API для видео https://api.other.example.org/video')
+        for message, topic in ((original, 42), (unrelated, 42), (other_topic, 43)):
+            message.reply_to = types.MessageReplyHeader(reply_to_msg_id=topic, forum_topic=True)
+
+        async def history():
+            for message in (original, unrelated, other_topic):
+                yield message
+
+        self.client.iter_messages = Mock(return_value=history())
+        self.rt.model.completion.side_effect = ModelUnavailable('Нет API модели')
+        self.assertTrue(await self.handle(command))
+        self.assertTrue(await self.handle(command))
+        self.client.iter_messages.assert_called_once_with(self.chat, limit=500, max_id=450, reply_to=42)
+        self.client.send_message.assert_awaited_once()
+        answer = self.client.send_message.call_args.args[1]
+        self.assertIn('https://t.me/c/123/42/70', answer)
+        self.assertNotIn('/69', answer)
+        self.assertNotIn('/68', answer)
+        self.assertNotIn('SECRET', answer)
+        self.assertNotIn('api.example.org', answer)
+        self.rt.model.completion.assert_not_awaited()
+
+    async def test_where_search_checks_posts_from_darya_and_reports_no_matches(self):
+        command = self.event('Где апи, которые ты кидала?', id=451)
+        other_author = self.message(82, 10, 'API https://api.example.org/v1')
+
+        async def history():
+            yield other_author
+
+        self.client.iter_messages = Mock(return_value=history())
+        self.assertTrue(await self.handle(command))
+        self.assertIn('Не нашла API', self.client.send_message.call_args.args[1])
+        self.rt.model.completion.assert_not_awaited()
+
     async def test_group_reader_drawing_request_returns_to_conversation(self):
         await self.grant_group_reader()
         self.assertFalse(await self.handle(self.event('Даша нарисуй кота',user=20,id=339)))
