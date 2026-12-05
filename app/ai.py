@@ -668,7 +668,7 @@ class Model:
             provider_seconds = remaining if index == len(ready) - 1 else min(
                 MAX_PROVIDER_SECONDS, remaining / (len(ready) - index))
             if tool_schema is not None and index == 0 and provider['signature'] == self.active_provider:
-                provider_seconds = max(provider_seconds, min(5, remaining * 0.6))
+                provider_seconds = max(provider_seconds, min(21, remaining * 0.87))
             trace = direct_model_request.get()
             if provider['id'] != 'primary' and trace and trace[2] is asyncio.current_task():
                 self.store.execute("UPDATE direct_requests SET fallback=1 WHERE chat_id=? AND batch_id=? AND fallback=0", trace[:2])

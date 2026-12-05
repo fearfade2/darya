@@ -403,12 +403,12 @@ class TelegramApiChecks:
         if self.model is None:
             return {}
         try:
-            async with asyncio.timeout(11 if tool_schema else 7):
+            async with asyncio.timeout(25):
                 if tool_schema:
                     return await self.model.completion(messages, tool_schema=tool_schema, background=True,
-                                                       max_tokens=300, max_seconds=10)
+                                                       max_tokens=600, max_seconds=24)
                 return await self.model.completion(messages, with_tools=False, json_object=True, background=True,
-                                                   max_tokens=220, max_seconds=6, tool_schema=[])
+                                                   max_tokens=220, max_seconds=24, tool_schema=[])
         except (ValueError, TimeoutError):
             return {}
 
