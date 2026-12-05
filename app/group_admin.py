@@ -25,6 +25,8 @@ from .authority import authorized, authority_text, parse_delegation, DELEGATION_
 from .direct_messages import parse_direct_message, pending_message, continue_message
 from .group_replies import parse_group_reply, reply_target
 from .group_api_search import parse_api_search, search_topic_apis
+from .privacy import redact_credentials
+from .telegram_format import telegram_text
 from .group_join_requests import GroupJoinRequests, JOIN_ACTIONS, parse_join_command
 from .group_warnings import GroupWarnings, WARNING_ACTIONS, parse_warning_command
 from .group_members import GroupDeletedAccounts, DELETED_ACTIONS, parse_deleted_command, parse_member_question, member_info
@@ -349,8 +351,10 @@ class GroupAdmin:
         self.store.execute('DELETE FROM group_admin_pending WHERE chat_id=? AND topic_id=?',(chat_id,topic_id or 0))
 
     async def answer(self, event, text):
+        text, entities = telegram_text(redact_credentials(text)[:4000])
         sent = await self.telegram.client.send_message(event.chat_id,text[:4000],
-            **({'reply_to':message_topic(event.message)} if message_topic(event.message) else {}),parse_mode=None,link_preview=False)
+            **({'reply_to':message_topic(event.message)} if message_topic(event.message) else {}),
+            **({'formatting_entities':entities} if entities else {}),parse_mode=None,link_preview=False)
         if type(getattr(sent,'id',None)) is int:
             self.store.group_message(event.chat_id,sent.id,text,sender_id=self.telegram.account_id,sender_name='Дарья',
                                      reply_to=event.id,topic_id=message_topic(event.message),outgoing=True)

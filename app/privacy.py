@@ -38,6 +38,21 @@ _ADDRESS = re.compile(
     r'\b(?:живу|проживаю|нахожусь|родил(?:ся|ась)|переехал(?:а)?|мой адрес|'
     r'место жительства|ул\.|улица|проспект|переулок)\s+[^\n.!?;]{1,180}', re.I)
 _COORDINATES = re.compile(r'(?<!\d)[+-]?\d{1,3}[.,]\d{3,}\s*[,; ]\s*[+-]?\d{1,3}[.,]\d{3,}(?!\d)')
+_KNOWN_CREDENTIAL = re.compile(
+    r'(?<![\w-])(?:sk-|gsk_|gh[pousr]_|github_pat_|AIza|xox[baprs]-|eyJ)[\w.-]{12,}', re.I)
+_LABELED_CREDENTIAL = re.compile(
+    r'(\b(?:bearer[ \t]+|(?:api[ _-]?(?:key|ключ)|x-api-key|access[_ -]?token|токен|'
+    r'пароль|password)[\"\']?[ \t]*(?:[:=]|—)[ \t]*\n?[ \t]*[\"`\']?))'
+    r'([A-Za-z0-9_+/=.-]{8,})(?=[\"\'`\s,;)}\]]|$)', re.I)
+_QUERY_CREDENTIAL = re.compile(
+    r'([?&](?:api[_-]?key|key|token|access[_-]?token|signature|secret)=)[^&\s<>"\']+', re.I)
+
+
+def redact_credentials(text):
+    """Keep useful addresses and message text while removing credentials."""
+    masked = _QUERY_CREDENTIAL.sub(r'\1[скрыт]', text)
+    masked = _LABELED_CREDENTIAL.sub(r'\1[скрыт]', masked)
+    return _KNOWN_CREDENTIAL.sub('[скрыт]', masked)
 
 
 def _normal(text):

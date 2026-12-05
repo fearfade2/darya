@@ -10,7 +10,7 @@ from weakref import WeakValueDictionary
 from telethon import types, utils
 
 from .behavior import addressed, alias_names
-from .privacy import redact_locations
+from .privacy import redact_credentials, redact_locations
 from .telegram_media import audio_attachment
 
 
@@ -109,7 +109,7 @@ def reply_message_id(message):
 def public_context(rows, budget=24000, *, current_ids=()):
     result = []
     for row in reversed(rows):
-        text = redact_locations(row['text'])[:2400]
+        text = redact_locations(redact_credentials(row['text']))[:2400]
         item = dict(id=row['telegram_id'], author_id=row['sender_id'], author=row['sender_name'],
                     username=row['username'], text=text, reply_to=row['reply_to'],
                     topic_id=row['topic_id'], darya=bool(row['outgoing']), forwarded=bool(row['forwarded']),

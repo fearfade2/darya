@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 from telethon import types
 
-from app.telegram_api_checks import probe_endpoint, public_addresses
-from app.group_api_search import describe_api_post
+from app.telegram_api_checks import ProbeResult, probe_endpoint, public_addresses
+from app.group_api_search import api_entries
+from app.privacy import redact_credentials
+from app.topic_api_keys import configure_topic_key, topic_keys
 from tests import test_group_conversation as fixtures
 
 
@@ -26,7 +28,7 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
                 patch('app.telegram_api_checks.httpx.AsyncClient', return_value=client) as factory:
             result = await probe_endpoint('https://api.example.net/v1/video?key=private')
         request, = requests
-        self.assertIn('требуется авторизация', result)
+        self.assertIn('требуется авторизация', result.text)
         self.assertEqual(str(request.url), 'https://93.184.216.34/v1/video')
         self.assertEqual(request.headers['host'], 'api.example.net')
         self.assertEqual(request.extensions['sni_hostname'], 'api.example.net')
@@ -39,7 +41,18 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(asyncio.get_running_loop(), 'getaddrinfo', new=AsyncMock(return_value=addresses)):
             with self.assertRaises(ValueError):
                 await public_addresses('api.example.net')
-            self.assertIn('только публичных', await probe_endpoint('https://api.example.net/v1'))
+            result = await probe_endpoint('https://api.example.net/v1')
+            self.assertIn('только публичных', result.text)
+
+    def test_history_credentials_are_masked_but_base_url_is_kept(self):
+        source = ('8932 | 2026-12-05 | я: API-ключ:\n'
+                  'an-opaque-test-key254263\n'
+                  'Authorization: Bearer sk-myprivatevalue00\n'
+                  'Эндпоинт: https://api.example.net/v1?token=testing987')
+        masked = redact_credentials(source)
+        for value in ('an-opaque-test-key254263', 'sk-myprivatevalue00', 'testing987'):
+            self.assertNotIn(value, masked)
+        self.assertIn('https://api.example.net/v1', masked)
 
 
 class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
@@ -50,14 +63,80 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
 
     def test_base_urls_do_not_become_guessed_generation_endpoints(self):
         unknown = self.message(70, 'API https://api.example.net/v1\nmodel: grok-imagine-video')
-        summary = describe_api_post(unknown)
+        summary = next(api_entries(unknown)).format()
         self.assertIn('Базовый URL API — https://api.example.net/v1', summary)
         self.assertIn('Точный эндпоинт в посте не указан.', summary)
         self.assertIn('grok-imagine-video', summary)
         agnes = self.message(71, 'API https://apihub.agnes-ai.com/v1\nagnes-video-2.5')
-        summary = describe_api_post(agnes)
+        summary = next(api_entries(agnes)).format()
         self.assertIn('Видео — POST https://apihub.agnes-ai.com/v1/videos', summary)
         self.assertIn('Изображения — POST https://apihub.agnes-ai.com/v1/images/generations', summary)
+
+    async def test_owner_can_publish_and_unpublish_key_for_one_topic(self):
+        user = types.User(fixtures.OWNER, first_name='Владелец')
+        self.tg.send = AsyncMock(return_value=62)
+        def private_command(command):
+            message = types.Message(61, types.PeerUser(user.id), datetime.now(timezone.utc), command,
+                                    from_id=types.PeerUser(user.id))
+            return SimpleNamespace(id=61, chat_id=user.id, message=message, raw_text=command, is_private=True)
+
+        base = 'https://api.example.net/v1'
+        demo = 'demo-test-key123'
+        target = f'https://t.me/c/123/42 {base}'
+        share = private_command(f'/share_api_key {target} {demo}')
+        await configure_topic_key(self.tg, share, types.User(20, first_name='Участник'))
+        self.assertEqual(topic_keys(self.db, fixtures.CHAT, 42, [base]), [])
+        await configure_topic_key(self.tg, share, user)
+        self.assertNotIn(demo, self.tg.send.call_args.args[1])
+        self.assertEqual(topic_keys(self.db, fixtures.CHAT, 42, [base + '/videos']), [(base, demo)])
+        self.assertEqual(topic_keys(self.db, fixtures.CHAT, 43, [base]), [])
+        self.assertEqual(topic_keys(self.db, fixtures.CHAT, 42, ['https://other.example.net/v1']), [])
+        self.chat.forum = True
+        group_request = self.event(65, 'Даша, дай API-ключ')
+        group_request.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        await self.tg.on_message(group_request)
+        self.assertEqual(self.tg.send.call_args.kwargs['published_api'], (42, ()))
+        await configure_topic_key(self.tg, private_command(f'/unshare_api_key {target}'), user)
+        self.assertEqual(topic_keys(self.db, fixtures.CHAT, 42, [base]), [])
+
+    async def test_short_api_reply_uses_quoted_list_and_deduplicates_providers(self):
+        self.chat.forum = True
+        event = self.event(60, 'эндпоинт и апи', reply=59)
+        event.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=59, reply_to_top_id=42, forum_topic=True)
+        darya = self.message(59, '8932 | 2026-12-05 | я: Нашла API\n'
+                             'https://api.example.net/v1\nhttps://second.example.net/v1\n'
+                             'https://t.me/c/123/42/20\nhttps://t.me/c/123/42/21',
+                             sender=fixtures.SELF, out=True)
+        source = self.message(20, 'API https://api.example.net/v1\nPOST /v1/videos')
+        duplicate = self.message(21, 'API https://api.example.net/v1 https://second.example.net/v1 '
+                                 'https://unrelated.example.net/v1')
+        for item in (darya, source, duplicate):
+            item.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        event.get_reply_message.return_value = darya
+        self.tg.client.get_messages.side_effect = lambda chat, **kw: [source, duplicate] if 'ids' in kw else []
+        self.tg.client.iter_messages = Mock(side_effect=AssertionError('Short reply must not read topic history'))
+        self.rt.group_admin.dispatch = AsyncMock(side_effect=AssertionError('Short reply must bypass the planner'))
+        self.tg.send = AsyncMock(return_value=61)
+
+        await self.tg.on_message(event)
+
+        self.tg.send.assert_awaited_once()
+        answer = self.tg.send.call_args.args[1]
+        self.assertEqual(answer.count('Базовый URL API — https://api.example.net/v1'), 1)
+        self.assertIn('Эндпоинт — POST https://api.example.net/v1/videos', answer)
+        self.assertIn('https://second.example.net/v1', answer)
+        self.assertNotIn('unrelated', answer)
+        self.assertNotIn('8932', answer)
+        self.rt.group_admin.dispatch.assert_not_awaited()
+
+    async def test_only_working_omits_failed_checks_and_does_not_claim_generation(self):
+        urls = ['https://good.example.net/v1', 'https://bad.example.net/v1/videos']
+        with patch('app.telegram_api_checks.probe_endpoint', new=AsyncMock(side_effect=[
+                ProbeResult('успешный ответ', 200), ProbeResult('сервер ответил на HEAD', 404)])):
+            answer = await self.tg.api_checks.check_answer(urls, only_working=True)
+        self.assertIn('good.example.net', answer)
+        self.assertNotIn('bad.example.net', answer)
+        self.assertIn('Генерацию не запускала', answer)
 
     async def test_follow_up_from_non_admin_gives_api_and_endpoint_from_original_post(self):
         self.chat.forum = True
@@ -97,7 +176,7 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.tg.client.get_messages.side_effect = lambda chat, **kw: [source, foreign] if 'ids' in kw else []
         self.tg.send = AsyncMock(return_value=61)
 
-        with patch('app.telegram_api_checks.probe_endpoint', new=AsyncMock(return_value='адрес отвечает')) as probe:
+        with patch('app.telegram_api_checks.probe_endpoint', new=AsyncMock(return_value=ProbeResult('адрес отвечает', 200))) as probe:
             await self.tg.on_message(event)
             await self.tg.on_message(event)
         probe.assert_awaited_once_with('https://api.example.net/v1/video')
@@ -114,7 +193,7 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
                                 is_reply=False, is_group=False, is_private=True,
                                 get_sender=AsyncMock(return_value=sender), get_chat=AsyncMock(return_value=sender))
         self.tg.send = AsyncMock(return_value=12)
-        with patch('app.telegram_api_checks.probe_endpoint', new=AsyncMock(return_value='адрес отвечает')) as probe:
+        with patch('app.telegram_api_checks.probe_endpoint', new=AsyncMock(return_value=ProbeResult('адрес отвечает', 200))) as probe:
             await self.tg.on_message(event)
         probe.assert_awaited_once_with('https://api.example.net/v1')
         self.tg.send.assert_awaited_once()

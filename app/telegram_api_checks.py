@@ -5,6 +5,8 @@ import ipaddress
 import re
 import socket
 import time
+from dataclasses import dataclass
+from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -12,10 +14,12 @@ from telethon import errors, types, utils
 
 from .behavior import alias_names
 from .group_api_search import (
-    API, PRIVATE_PATH, SEARCH, VIDEO, api_endpoint_urls, api_history, api_message_prefix,
-    api_source_ids, describe_api_post, in_api_topic, message_urls, parse_api_search, search_topic_apis,
+    API, PRIVATE_PATH, SEARCH, VIDEO, add_api_entries, api_endpoint_urls, api_entries, api_history, api_topic,
+    api_message_prefix, api_source_ids, format_api_entries, in_api_topic, message_urls, parse_api_search,
+    search_topic_apis,
 )
 from .group_conversation import topic_root_reply
+from .topic_api_keys import topic_keys
 from .websites import _public_ip
 
 
@@ -24,8 +28,23 @@ THESE = re.compile(r'^проверь(?:те)?\s+(?:их|эти|те|все)\b', 
 AND_CHECK = re.compile(r'\bи\s+проверь(?:те)?\b', re.I)
 FIND_ABOVE = re.compile(r'\b(?:выше\s+поищи|поищи\s+выше|найди\s+выше)\b', re.I)
 ASK_KEY = re.compile(r'\b(?:ключ\w*|api\s*key|сам[уо]\s+(?:api|апи))\b', re.I)
+SHORT_DETAILS = re.compile(r'(?:эндпоинт\w*\s+(?:и\s+)?(?:api|апи)|'
+                           r'(?:api|апи)\s+(?:и\s+)?эндпоинт\w*)[\s.!?]*', re.I)
+ONLY_WORKING = re.compile(r'\bтолько\s+(?:рабоч\w*|работающ\w*|доступн\w*)\b', re.I)
+CHECK_ALL = re.compile(r'\bпроверь(?:те)?\s+все\b', re.I)
 MAX_ENDPOINTS = 4
+MAX_ALL_ENDPOINTS = 12
 GLOBAL_IPV6 = ipaddress.ip_network('2000::/3')
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    text: str
+    status_code: int = 0
+
+    @property
+    def reachable(self):
+        return 200 <= self.status_code < 300
 
 
 async def public_addresses(host):
@@ -57,16 +76,16 @@ async def probe_endpoint(url):
                     try:
                         response = await client.request('HEAD', target, headers={'Host': parsed.hostname},
                                                         extensions={'sni_hostname': parsed.hostname})
-                        return describe_status(response.status_code)
+                        return ProbeResult(describe_status(response.status_code), response.status_code)
                     except httpx.ConnectError:
                         continue
-        return 'соединение не установлено'
+        return ProbeResult('соединение не установлено')
     except ValueError:
-        return 'доступна проверка только публичных HTTPS-адресов без секретов'
+        return ProbeResult('доступна проверка только публичных HTTPS-адресов без секретов')
     except socket.gaierror:
-        return 'домен не разрешается'
+        return ProbeResult('домен не разрешается')
     except (OSError, TimeoutError, httpx.HTTPError):
-        return 'сервер не ответил вовремя или соединение прервалось'
+        return ProbeResult('сервер не ответил вовремя или соединение прервалось')
 
 
 def describe_status(code):
@@ -79,7 +98,7 @@ def describe_status(code):
     elif code == 403:
         text = 'сервер ограничил доступ'
     elif code == 404:
-        text = 'сервер ответил, путь не найден'
+        text = 'сервер ответил на HEAD, работа эндпоинта не подтверждена'
     elif code == 405:
         text = 'сервер ответил, метод проверки не поддерживается'
     elif code == 429:
@@ -104,24 +123,29 @@ class TelegramApiChecks:
         posts = await self.telegram.client.get_messages(chat, ids=ids)
         return [post for post in posts if in_api_topic(chat, source, post, since) and post.id in ids]
 
-    async def details(self, chat, source, reply, since, search, command):
+    async def details(self, chat, source, reply, since, search, command, *, only_reply=False):
         video, own_posts = search or (bool(VIDEO.search(command)), False)
         prefix = api_message_prefix(chat, source)
         if in_api_topic(chat, source, reply, since):
             posts = await self.referenced_posts(chat, source, reply, since)
-            if not posts and list(api_endpoint_urls(reply)):
-                posts = [reply]
-            blocks = [describe_api_post(post, prefix, video=video) for post in posts
-                      if list(api_endpoint_urls(post, video))]
-            if blocks:
-                return 'Вот адреса и модели из этих сообщений.\n\n' + '\n\n'.join(blocks[:4])
+            reply_entries = list(api_entries(reply, prefix, video=video))
+            hosts = {entry.host for entry in reply_entries}
+            found = {}
+            for post in posts:
+                add_api_entries(found, api_entries(post, prefix, video=video), allowed_hosts=hosts)
+            add_api_entries(found, reply_entries)
+            if found:
+                heading = 'Вот API и эндпоинты из сообщения, на которое ты ответил.'
+                return heading + '\n\n' + format_api_entries(found, 3 if only_reply else 4)
+        if only_reply:
+            return 'Ответь «эндпоинт и апи» на сообщение со списком API или с адресом нужного сервиса.'
         return await search_topic_apis(self.telegram.client, chat, source, video=video, own_posts=own_posts,
                                        account_id=self.telegram.account_id, since=since)
 
-    async def urls(self, event, chat, source, reply, since):
+    async def urls(self, event, chat, source, reply, since, limit):
         urls = list(api_endpoint_urls(source, explicit=True))
         if urls:
-            return urls[:MAX_ENDPOINTS]
+            return urls
         client = self.telegram.client
         if in_api_topic(chat, source, reply, since):
             urls = list(api_endpoint_urls(reply, explicit=True))
@@ -133,7 +157,7 @@ class TelegramApiChecks:
             video = bool(VIDEO.search(source.message or ''))
             async for post in api_history(client, chat, source, since):
                 urls.extend(api_endpoint_urls(post, video))
-                if len(dict.fromkeys(urls)) >= MAX_ENDPOINTS:
+                if len(dict.fromkeys(urls)) >= limit:
                     break
         return urls
 
@@ -149,10 +173,15 @@ class TelegramApiChecks:
         command = text[address.end():] if address else text.lstrip()
         search = parse_api_search(command) if event.is_group else None
         check = CHECK.match(command) or (search is not None and AND_CHECK.search(command))
+        check_limit = MAX_ALL_ENDPOINTS if CHECK_ALL.search(command) else MAX_ENDPOINTS
+        short_details = bool(SHORT_DETAILS.fullmatch(command))
         replying = event.is_reply and not topic_root_reply(source)
+        key_request = bool(event.is_group and SEARCH.match(command) and ASK_KEY.search(command)
+                           and (API.search(command) or replying))
         follow_up = replying and (SEARCH.match(command) and (API.search(command) or ASK_KEY.search(command))
                                   or FIND_ABOVE.search(command))
-        if (not (check or search is not None or follow_up) or not isinstance(sender, types.User) or sender.bot
+        if (not (check or search is not None or follow_up or short_details or key_request)
+                or not isinstance(sender, types.User) or sender.bot
                 or source.fwd_from or source.via_bot_id or source.edit_date or not source.date
                 or abs(time.time() - source.date.timestamp()) > 300
                 or not settings['enabled'] or event.is_group and not settings['group_enabled']
@@ -169,7 +198,7 @@ class TelegramApiChecks:
             return False
         if not has_target and not (reply and (API.search(reply.message or '') or message_urls(reply))):
             return False
-        if not check and search is None and not (
+        if not (check or short_details or key_request) and search is None and not (
             reply and (API.search(reply.message or '') or any(api_endpoint_urls(reply)))
         ):
             return False
@@ -191,6 +220,7 @@ class TelegramApiChecks:
         scope = tg.store.dialog_scope(event.chat_id, 0)
         reset = tg.store.rows('SELECT started FROM dialog_contexts WHERE contact_id=? AND sender_id=0', (event.chat_id,))
         async with self.slots:
+            published_api = None
             try:
                 async with asyncio.timeout(15):
                     chat = await event.get_chat()
@@ -198,27 +228,47 @@ class TelegramApiChecks:
                         return True
                     since = reset[0]['started'] if reset else 0
                     if check:
-                        urls = await self.urls(event, chat, source, reply, since)
+                        urls = await self.urls(event, chat, source, reply, since, check_limit)
                     else:
-                        answer = await self.details(chat, source, reply, since, search, command)
-                        if ASK_KEY.search(command):
-                            answer += '\n\nДля авторизации используй свой API-ключ от провайдера.'
+                        direct_key = key_request and not replying and search is None
+                        answer = '' if direct_key else await self.details(
+                            chat, source, reply, since, search, command, only_reply=short_details)
+                        if event.is_group and (key_request or short_details or ASK_KEY.search(command)):
+                            origin = source if direct_key else SimpleNamespace(message=answer, entities=[])
+                            urls = tuple(api_endpoint_urls(origin, explicit=True))
+                            topic = api_topic(chat, source)
+                            if (urls or direct_key) and topic_keys(tg.store, event.chat_id, topic, urls):
+                                published_api = (topic, urls)
+                                if not answer:
+                                    answer = 'API-ключ, опубликованный для этой темы.'
+                            elif direct_key:
+                                answer = 'Укажи адрес API или ответь на его сообщение. Выдаю ключи, опубликованные для этой темы.'
             except (TimeoutError, errors.RPCError, OSError):
                 answer = 'Не смогла прочитать исходное сообщение в Telegram.'
             else:
                 if check:
-                    answer = await self.check_answer(urls)
+                    answer = await self.check_answer(urls, limit=check_limit, only_working=bool(ONLY_WORKING.search(command)))
             settings = tg.store.settings()
             if (tg.store.scope_active(scope) and not tg.store.dialog_blocked(event.chat_id)
                     and settings['enabled'] and (not event.is_group or settings['group_enabled'])):
-                await tg.send(event.chat_id, answer[:3800], immediate=True, reply_to=event.id)
+                await tg.send(event.chat_id, answer[:2500] if published_api else answer[:3800],
+                              immediate=True, reply_to=event.id, **({'published_api': published_api} if published_api else {}))
         return True
 
-    async def check_answer(self, urls):
-        endpoints = list(dict.fromkeys(urls))[:MAX_ENDPOINTS]
+    async def check_answer(self, urls, *, limit=MAX_ENDPOINTS, only_working=False):
+        unique = list(dict.fromkeys(urls))
+        endpoints = unique[:limit]
         if not endpoints:
             return 'Не нашла адрес API. Пришли ссылку или ответь на сообщение с адресом.'
-        results = await asyncio.gather(*(probe_endpoint(url) for url in endpoints))
-        lines = [f'• {url} — {result}' for url, result in zip(endpoints, results)]
-        return '\n'.join(['Проверила доступность адресов:', *lines, '',
-                          'Проверка показывает ответ сервера. Для проверки генерации обычно нужен ключ.'])
+        results = []
+        for i in range(0, len(endpoints), MAX_ENDPOINTS):
+            batch = endpoints[i:i + MAX_ENDPOINTS]
+            results.extend(zip(batch, await asyncio.gather(*(probe_endpoint(url) for url in batch))))
+        lines = [f'• {url} — {result.text}' for url, result in results if result.reachable or not only_working]
+        limit_note = f'Проверила первые {len(endpoints)} адресов из {len(unique)}.' if len(unique) > limit else ''
+        if only_working and not lines:
+            return 'Ни один из проверенных адресов не получил успешного ответа на HEAD. Рабочую генерацию подтвердить не удалось.' + (
+                '\n' + limit_note if limit_note else '')
+        heading = 'Адреса, успешно ответившие на HEAD:' if only_working else 'Результаты проверки доступности:'
+        notes = [part for part in (limit_note, 'Это проверка доступности по HEAD. Генерацию не запускала.') if part]
+        return '\n'.join([heading, *lines, '', *notes])

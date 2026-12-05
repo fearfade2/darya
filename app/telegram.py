@@ -18,6 +18,9 @@ from .telegram_media import audio_attachment
 from .voice import CallUnavailable, MAX_VOICE_BYTES, MAX_VOICE_SECONDS
 from .session_guard import SessionGuard, GuardPolicyError, SECURITY_PEER, security_message
 from .telegram_api_checks import TelegramApiChecks
+from .privacy import redact_credentials
+from .topic_api_keys import configure_topic_key, topic_keys
+from .telegram_format import telegram_text
 
 REPLY_PRESENCE_REFRESH_SECONDS = 2
 
@@ -495,6 +498,8 @@ class Telegram:
                 return
             if not sender or sender.id == self.account_id:
                 return
+            if await configure_topic_key(self, event, sender):
+                return
             voice = self.voice_attribute(event.message)
             if voice and event.is_group and self.group_conversation and settings['group_enabled']:
                 from .group_conversation import topic_id
@@ -689,9 +694,12 @@ class Telegram:
                 'restrictions': sorted(set(blocked)),
                 'restricted_until': max(deadlines) if deadlines and all(deadlines) else None}
 
-    async def send(self, contact_id, text, *, manual=False, immediate=False, before_dispatch=None, reply_to=None):
+    async def send(self, contact_id, text, *, manual=False, immediate=False, before_dispatch=None, reply_to=None,
+                   published_api=None):
         if not self.ready():
             raise ValueError("Telegram не подключён")
+        if contact_id < 0 and not manual:
+            text = redact_credentials(text)
         self.require_unblocked(contact_id)
         settings = self.store.settings()
         natural = settings["typing_enabled"] and not immediate
@@ -719,8 +727,14 @@ class Telegram:
             self.require_unblocked(contact_id)
             if before_dispatch:
                 before_dispatch()
+            if published_api and contact_id < 0:
+                topic, urls = published_api
+                keys = topic_keys(self.store, contact_id, topic, urls)
+                if keys:
+                    text += '\n\n' + '\n'.join(f'{base}\nAPI-ключ: `{key}`' for base, key in keys[:3])
+            text, entities = (text, []) if manual else telegram_text(text)
             request = functions.messages.SendMessageRequest(
-                peer=peer, message=text, entities=[], no_webpage=True,
+                peer=peer, message=text, entities=entities, no_webpage=True,
                 reply_to=types.InputReplyToMessage(reply_to) if reply_to is not None else None)
             with measure_request(self.store, "telegram_ms"):
                 result = await self.client(request)

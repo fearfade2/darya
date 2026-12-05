@@ -1,5 +1,6 @@
 """Find API references in the Telegram topic where the request was made."""
 import re
+from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit
 
 from telethon import types, utils
@@ -12,12 +13,12 @@ API = re.compile(r'\b(?:api|апи|апиш\w*|эндпоинт\w*)\b', re.I)
 VIDEO = re.compile(r'видео|(?:^|[^a-z])(?:video|veo[23]?|kling|hunyuanvideo|hailuo)(?:[^a-z]|$)', re.I)
 SEARCH = re.compile(r'^\s*(?:найди|поищи|посмотри|покажи|дай|скинь|пришли|покидай|где)\b', re.I)
 IN_TOPIC = re.compile(
-    r'\b(?:тут|здесь|в эт(?:ой теме|ом чате|ой группе)|в теме|в истории|выше|'
+    r'\b(?:тут|здесь|в эт(?:ой теме|ом чате|ой группе|ом форуме)|'
+    r'из эт(?:ой темы|ого чата|ого форума)|в теме|в истории|выше|'
     r'которые?\s+(?:ты\s+)?(?:давал\w*|скидывал\w*|скинул\w*|кидал\w*|присылал\w*|прислал\w*|публиковал\w*))\b', re.I)
 SELF_POSTS = re.compile(
     r'\bты\s+(?:давал\w*|скидывал\w*|скинул\w*|кидал\w*|присылал\w*|прислал\w*|публиковал\w*)\b', re.I)
 URL = re.compile(r'https?://[^\s<>"`«»]+', re.I)
-REQUEST = re.compile(r'\b(?:найди|поищи|подскажите?|нуж[еаы]н?\w*|ищу|скиньте|дайте|есть у кого)\b', re.I)
 PRIVATE_PATH = re.compile(r'(?:^|[/.])(?:sk-|gh[pousr]_|eyJ)[\w.-]{12,}|[A-Za-z0-9_-]{48,}', re.I)
 HTTP_ROUTE = re.compile(r'\b(POST|GET|PUT|PATCH|DELETE)\s+`?(https?://[^\s`<>"»]+|/[a-z0-9_./{}-]+)', re.I)
 OPERATION_PATH = re.compile(r'/(?:images?|videos?|generate|generations|chat/completions|responses|models)(?:/|$)', re.I)
@@ -26,6 +27,7 @@ MEDIA_MODEL = re.compile(
     r'[-_.][a-z0-9][a-z0-9_.-]{0,36}(?![\w-])', re.I)
 MODEL_FIELD = re.compile(r'["\']model["\']\s*:\s*["\']([a-z0-9][a-z0-9_./:-]{1,63})["\']', re.I)
 AGNES_DOCS = 'https://github.com/AgnesAI-Labs/skills/blob/main/agnes-ai-models/SKILL.md'
+DOC_PATH = re.compile(r'/(?:docs|wiki|blob)(?:/|$)', re.I)
 
 
 def parse_api_search(text):
@@ -69,20 +71,6 @@ def api_endpoint_urls(message, video=False, *, explicit=False):
             yield shown
 
 
-def matching_references(message, video):
-    text = message.message or ''
-    references = {(parts.hostname, parts.path.rstrip('/'))
-                  for parts in map(urlsplit, api_endpoint_urls(message, video))}
-    if references:
-        return references
-    if not message_urls(message) and API.search(text) and (not video or VIDEO.search(text)):
-        # A post can name a source without a clickable URL.
-        if not REQUEST.search(text) and '?' not in text and re.search(r'\b(?:работает|наш[её]л|проверил\w*|'
-                                                                     r'генериру\w*|документаци\w*|эндпоинт\w*)\b', text, re.I):
-            return {('', str(message.id))}
-    return set()
-
-
 def api_topic(chat, message):
     return topic_id(message) or int(bool(getattr(chat, 'forum', False)))
 
@@ -113,46 +101,87 @@ def api_source_ids(chat, source, reply):
     return list(dict.fromkeys(ids))[:6]
 
 
-def describe_api_post(post, prefix='', *, video=False):
+@dataclass(frozen=True)
+class ApiEntry:
+    host: str
+    base: str
+    endpoints: tuple[str, ...]
+    models: tuple[str, ...]
+    docs: str
+    source: str
+
+    def format(self):
+        lines = [self.host]
+        if self.base:
+            lines.append(f'Базовый URL API — {self.base}')
+        if self.endpoints:
+            if self.docs == AGNES_DOCS:
+                lines.extend(('Видео — ' + self.endpoints[0], 'Изображения — ' + self.endpoints[1]))
+            else:
+                lines.extend(f'Эндпоинт — {endpoint}' for endpoint in self.endpoints[:3])
+        else:
+            lines.append('Точный эндпоинт в посте не указан.')
+        if self.models:
+            lines.append('Модели из поста — ' + ', '.join(self.models[:5]))
+        if self.docs:
+            lines.append('Документация — ' + self.docs)
+        lines.append('Источник — ' + self.source)
+        return '\n'.join(lines)
+
+
+def api_models(text):
+    models = dict.fromkeys(MODEL_FIELD.findall(text) + MEDIA_MODEL.findall(text))
+    return tuple(model for model in models if not PRIVATE_PATH.search(model))
+
+
+def api_entries(post, prefix='', *, video=False):
     text = post.message or ''
-    urls = list(dict.fromkeys(url for url in api_endpoint_urls(post, video) if len(url) <= 180))[:5]
+    urls = list(dict.fromkeys(url for url in api_endpoint_urls(post, video) if len(url) <= 180
+                             and not DOC_PATH.search(urlsplit(url).path)
+                             and not urlsplit(url).netloc.startswith(('docs.', 'wiki.'))))[:8]
     routes = [(method.upper(), target.split('?', 1)[0].split('#', 1)[0].rstrip('.,;)'))
               for method, target in HTTP_ROUTE.findall(text)]
-    models = list(dict.fromkeys(MODEL_FIELD.findall(text) + MEDIA_MODEL.findall(text)))
-    models = [model for model in models if not PRIVATE_PATH.search(model)][:8]
-    lines = []
-    for host in dict.fromkeys(urlsplit(url).netloc for url in urls):
+    hosts = list(dict.fromkeys(urlsplit(url).netloc for url in urls))
+    link = f'{prefix}{post.id}' if prefix else f'сообщение №{post.id}'
+    for host in hosts:
         addresses = [url for url in urls if urlsplit(url).netloc == host]
-        api_urls = [url for url in addresses if not OPERATION_PATH.search(urlsplit(url).path)
-                    and not re.search(r'/(?:docs|wiki)(?:/|$)', urlsplit(url).path, re.I)]
         origin = urlsplit(addresses[0])._replace(path='').geturl()
-        if api_urls:
-            lines.append(f'Базовый URL API — {api_urls[0]}')
-        elif any(OPERATION_PATH.search(urlsplit(url).path) for url in addresses):
-            version = re.match(r'^/v\d+(?=/|$)', urlsplit(addresses[0]).path)
-            lines.append('Базовый URL API — ' + origin + (version[0] if version else ''))
         operations = {}
         for method, target in routes:
             endpoint = public_api_url(target if target.startswith(('https://', 'http://')) else origin + target)
             if (endpoint and len(endpoint) <= 180 and urlsplit(endpoint).netloc == host
-                    and (len({urlsplit(url).netloc for url in urls}) == 1 or target.startswith(('http://', 'https://')))):
+                    and (len(hosts) == 1 or target.startswith(('http://', 'https://')))):
                 operations[endpoint] = f'{method} {endpoint}'
         for url in addresses:
-            if OPERATION_PATH.search(urlsplit(url).path) and '/docs/' not in urlsplit(url).path:
+            if OPERATION_PATH.search(urlsplit(url).path):
                 operations.setdefault(url, url)
-        if operations:
-            lines.append('Эндпоинт — ' + ', '.join(list(operations.values())[:3]))
-        elif host == 'apihub.agnes-ai.com' and 'https://apihub.agnes-ai.com/v1' in addresses:
-            lines.append('Видео — POST https://apihub.agnes-ai.com/v1/videos')
-            lines.append('Изображения — POST https://apihub.agnes-ai.com/v1/images/generations')
-            lines.append('Документация — ' + AGNES_DOCS)
+        base = next((address for address in addresses if address not in operations), '')
+        if not base:
+            version = re.match(r'^/v\d+(?=/|$)', urlsplit(addresses[0]).path)
+            base = origin + (version[0] if version else '')
+        docs = ''
+        if not operations and host == 'apihub.agnes-ai.com' and base.rstrip('/') == 'https://apihub.agnes-ai.com/v1':
+            endpoints = ('POST https://apihub.agnes-ai.com/v1/videos',
+                         'POST https://apihub.agnes-ai.com/v1/images/generations')
+            docs = AGNES_DOCS
         else:
-            lines.append('Точный эндпоинт в посте не указан.')
-    if models:
-        lines.append('Модели из поста — ' + ', '.join(models))
-    link = f'{prefix}{post.id}' if prefix else f'сообщение №{post.id}'
-    lines.append('Источник — ' + link)
-    return '\n'.join(lines)
+            endpoints = tuple(operations.values())
+        model_text = text if len(hosts) == 1 else '\n'.join(line for line in text.splitlines() if host in line)
+        yield ApiEntry(host, base, endpoints, api_models(model_text), docs, link)
+
+
+def add_api_entries(found, entries, *, allowed_hosts=None):
+    for entry in entries:
+        if allowed_hosts and entry.host not in allowed_hosts:
+            continue
+        previous = found.get(entry.host)
+        if previous is None or (entry.endpoints and not previous.endpoints):
+            found[entry.host] = entry
+
+
+def format_api_entries(found, limit):
+    entries = sorted(found.values(), key=lambda entry: not bool(entry.endpoints))
+    return '\n\n'.join(entry.format() for entry in entries[:limit])
 
 
 async def api_history(client, chat, source, since):
@@ -164,21 +193,16 @@ async def api_history(client, chat, source, since):
 
 
 async def search_topic_apis(client, chat, source, *, video, own_posts, account_id, since=0):
-    seen = set()
-    found = []
+    found = {}
     prefix = api_message_prefix(chat, source)
     async for message in api_history(client, chat, source, since):
         if own_posts and not (message.out or message.sender_id == account_id):
             continue
-        references = matching_references(message, video)
-        if not references - seen:
-            continue
-        seen.update(references)
-        found.append(describe_api_post(message, prefix, video=video))
-        if len(found) == 4:
+        add_api_entries(found, api_entries(message, prefix, video=video))
+        if sum(bool(entry.endpoints) for entry in found.values()) >= 4:
             break
     place = 'в этой теме' if getattr(chat, 'forum', False) else 'в этом чате'
     subject = 'API для генерации видео' if video else 'API'
     if not found:
         return f'Не нашла {subject} {place} в последних {HISTORY_LIMIT} сообщениях.'
-    return f'Нашла {subject} {place}.\n\n' + '\n\n'.join(found)
+    return f'Нашла {subject} {place}.\n\n' + format_api_entries(found, 4)

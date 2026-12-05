@@ -13,7 +13,7 @@ from typing import Literal
 from telethon import errors, functions, types, utils
 
 from .dialogs import current_dialog
-from .privacy import redact_locations
+from .privacy import redact_credentials, redact_locations
 from .session_guard import SECURITY_PEER
 from .telegram_media import audio_metadata
 from .vision import normalize
@@ -403,7 +403,7 @@ class TelegramAccount:
                 for message in messages:
                     if isinstance(message,types.Message) and safe_message(message): media.capture(message,peer_id)
             return {'chat_id': peer_id, 'messages': [{'message_id': m.id, 'sender_id': m.sender_id, 'outgoing': bool(m.out),
-                     'date': m.date.isoformat(), 'text': redact_locations(m.message or '')[:4000],
+                     'date': m.date.isoformat(), 'text': redact_locations(redact_credentials(m.message or ''))[:4000],
                      'has_media': bool(m.media)} for m in messages if isinstance(m, types.Message) and safe_message(m)]}
         async with self.lock:
             if name == 'manage_profile':
@@ -669,7 +669,9 @@ def account_result_text(name, result):
         return '\n'.join(f"{row['name']} ({row['id']})" + (' — архив' if row['archived'] else '') +
                          (' — закреплён' if row['pinned'] else '') + f" — непрочитано: {row['unread_count']}" for row in result['dialogs']) or 'Диалогов нет.'
     if name == 'telegram_history':
-        return '\n'.join(f"{row['message_id']} | {row['date']} | {'я' if row['outgoing'] else row['sender_id']}: {row['text'] or '[Вложение]'}" for row in result['messages']) or 'Сообщений не найдено.'
+        return '\n'.join(f"{row['message_id']} | {row['date']} | {'я' if row['outgoing'] else row['sender_id']}: "
+                         + redact_credentials(row['text'] or '[Вложение]')
+                         for row in result['messages']) or 'Сообщений не найдено.'
     name_text = ' '.join(filter(None, [result['first_name'], result['last_name']]))
     lines = [name_text + (' — @' + result['username'] if result['username'] else ''), 'ID: ' + str(result['id']),
              'Био: ' + (result['bio'] or 'не указано или скрыто'), 'Статус: ' + result['status']]
