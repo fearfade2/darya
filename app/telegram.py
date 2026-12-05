@@ -17,6 +17,7 @@ from .vision import MAX_BYTES, save_visual
 from .telegram_media import audio_attachment
 from .voice import CallUnavailable, MAX_VOICE_BYTES, MAX_VOICE_SECONDS
 from .session_guard import SessionGuard, GuardPolicyError, SECURITY_PEER, security_message
+from .telegram_api_checks import TelegramApiChecks
 
 REPLY_PRESENCE_REFRESH_SECONDS = 2
 
@@ -77,6 +78,7 @@ class Telegram:
         self.before_drop = None
         self.group_admin = None
         self.group_conversation = None
+        self.api_checks = TelegramApiChecks(self)
         self.voice_engine = None
         self.voice_slots = asyncio.Semaphore(2)
         self.group_voice_pending = {}
@@ -500,6 +502,8 @@ class Telegram:
                 self.group_voice_pending.setdefault(voice_key, {})[event.id] = asyncio.current_task()
             if event.is_group and self.group_conversation:
                 await self.group_conversation.prepare(event,sender)
+            if await self.api_checks.handle(event, sender):
+                return
             if event.is_group and self.group_admin:
                 if await self.group_admin.dispatch(event, sender):
                     return

@@ -26,13 +26,16 @@ def parse_api_search(text):
     return bool(VIDEO.search(text)), bool(SELF_POSTS.search(text))
 
 
-def matching_references(message, video):
-    text = message.message or ''
-    urls = URL.findall(text)
+def message_urls(message):
+    urls = URL.findall(message.message or '')
     if message.entities:
         urls.extend(entity.url for entity in message.entities if isinstance(entity, types.MessageEntityTextUrl))
-    references = set()
-    for url in urls:
+    return urls
+
+
+def api_endpoint_urls(message, video=False, *, explicit=False):
+    text = message.message or ''
+    for url in message_urls(message):
         try:
             parts = urlsplit(url.rstrip('.,;!…)]'))
             host = parts.hostname or ''
@@ -43,13 +46,19 @@ def matching_references(message, video):
                 or '.' not in host or host in {'t.me', 'telegram.me', 'www.t.me'}):
             continue
         shown = parts._replace(query='', fragment='').geturl()
-        if not (API.search(text) or API.search(shown) or re.search(r'/(?:v\d+|models|docs)(?:/|$)', parts.path)):
+        if not (explicit or API.search(text) or API.search(shown) or re.search(r'/(?:v\d+|models|docs)(?:/|$)', parts.path)):
             continue
         if not video or VIDEO.search(text) or VIDEO.search(shown):
-            references.add((host, parts.path.rstrip('/')))
+            yield shown
+
+
+def matching_references(message, video):
+    text = message.message or ''
+    references = {(parts.hostname, parts.path.rstrip('/'))
+                  for parts in map(urlsplit, api_endpoint_urls(message, video))}
     if references:
         return references
-    if not urls and API.search(text) and (not video or VIDEO.search(text)):
+    if not message_urls(message) and API.search(text) and (not video or VIDEO.search(text)):
         # A post can name a source without a clickable URL.
         if not REQUEST.search(text) and '?' not in text and re.search(r'\b(?:работает|наш[её]л|проверил\w*|'
                                                                      r'генериру\w*|документаци\w*|эндпоинт\w*)\b', text, re.I):
@@ -57,30 +66,44 @@ def matching_references(message, video):
     return set()
 
 
-async def search_topic_apis(client, chat, source, *, video, own_posts, account_id, since=0):
-    chat_id = utils.get_peer_id(chat)
-    topic = topic_id(source)
-    main_topic = 1 if getattr(chat, 'forum', False) else 0
-    scope_topic = topic or main_topic
+def api_topic(chat, message):
+    return topic_id(message) or int(bool(getattr(chat, 'forum', False)))
+
+
+def in_api_topic(chat, source, message, since):
+    return (isinstance(message, types.Message) and message.chat_id == utils.get_peer_id(chat)
+            and 0 < message.id < source.id and api_topic(chat, message) == api_topic(chat, source)
+            and message.date and message.date.timestamp() >= since)
+
+
+def api_message_prefix(chat, source):
+    if not isinstance(chat, types.Channel):
+        return ''
+    prefix = f'https://t.me/{chat.username}' if chat.username else f'https://t.me/c/{chat.id}'
+    topic = api_topic(chat, source)
+    return f'{prefix}/{topic}/' if topic > 1 else f'{prefix}/'
+
+
+async def api_history(client, chat, source, since):
+    scope_topic = api_topic(chat, source)
     thread = {'reply_to': scope_topic} if scope_topic > 1 else {}
+    async for message in client.iter_messages(chat, limit=HISTORY_LIMIT, max_id=source.id, **thread):
+        if in_api_topic(chat, source, message, since):
+            yield message
+
+
+async def search_topic_apis(client, chat, source, *, video, own_posts, account_id, since=0):
     seen = set()
     found = []
-    async for message in client.iter_messages(chat, limit=HISTORY_LIMIT, max_id=source.id, **thread):
-        if (not isinstance(message, types.Message) or utils.get_peer_id(message.peer_id) != chat_id
-                or not 0 < message.id < source.id or (topic_id(message) or main_topic) != scope_topic
-                or not message.date or message.date.timestamp() < since):
-            continue
+    prefix = api_message_prefix(chat, source)
+    async for message in api_history(client, chat, source, since):
         if own_posts and not (message.out or message.sender_id == account_id):
             continue
         references = matching_references(message, video)
         if not references - seen:
             continue
         seen.update(references)
-        if isinstance(chat, types.Channel):
-            prefix = f'https://t.me/{chat.username}' if chat.username else f'https://t.me/c/{chat.id}'
-            link = f'{prefix}/{scope_topic}/{message.id}' if scope_topic > 1 else f'{prefix}/{message.id}'
-        else:
-            link = f'сообщение №{message.id}'
+        link = f'{prefix}{message.id}' if prefix else f'сообщение №{message.id}'
         found.append(f'• {link}')
         if len(found) == 6:
             break
