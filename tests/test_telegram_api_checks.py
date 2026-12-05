@@ -10,7 +10,7 @@ from telethon import types
 from app.telegram_api_checks import ProbeResult, probe_endpoint, public_addresses
 from app.group_api_search import api_entries
 from app.privacy import redact_credentials
-from app.topic_api_keys import configure_topic_key, topic_keys
+from app.topic_api_keys import SOURCE_FIELD, configure_topic_key, keys_from_topic_posts, published_post_pairs, topic_keys
 from tests import test_group_conversation as fixtures
 
 
@@ -98,6 +98,39 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tg.send.call_args.kwargs['published_api'], (42, ()))
         await configure_topic_key(self.tg, private_command(f'/unshare_api_key {target}'), user)
         self.assertEqual(topic_keys(self.db, fixtures.CHAT, 42, [base]), [])
+
+    async def test_key_from_daryas_original_publication_is_used_in_enabled_topic(self):
+        self.chat.forum = True
+        self.db.update_settings({SOURCE_FIELD: {f'{fixtures.CHAT}/42': fixtures.OWNER}})
+        self.tg.send = AsyncMock(return_value=62)
+        base = 'https://api.example.net/v1'
+        demo = 'demo-test-key123'
+        event = self.event(60, 'дай ключ и эндпоинт', reply=40)
+        event.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=40, reply_to_top_id=42, forum_topic=True)
+        body = f'API-ключ:\n{demo}\n\nЭндпоинт: {base}\nМодель: agnes-video-2.5'
+        post = self.message(40, body, sender=fixtures.SELF, out=True)
+        post.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        event.get_reply_message.return_value = post
+
+        await self.tg.on_message(event)
+
+        self.assertNotIn(demo, self.tg.send.call_args.args[1])
+        self.assertEqual(self.tg.send.call_args.kwargs['topic_post_keys'], (42, (base,), (40,), 0))
+        self.tg.client.get_messages.return_value = [post]
+        result = await keys_from_topic_posts(self.tg, self.chat, fixtures.CHAT, 42, 60, (40,), (base,), 0)
+        self.assertEqual(result, [(base, demo)])
+        self.assertEqual(await keys_from_topic_posts(self.tg, self.chat, fixtures.CHAT, 43, 60, (40,), (base,), 0), [])
+        self.db.update_settings({SOURCE_FIELD: {f'{fixtures.CHAT}/43': fixtures.OWNER}})
+        self.assertEqual(await keys_from_topic_posts(self.tg, self.chat, fixtures.CHAT, 43, 60, (40,), (base,), 0), [])
+
+    def test_posts_from_others_and_history_dumps_are_not_key_sources(self):
+        content = 'API-ключ: demo-test-key123\nЭндпоинт: https://api.example.net/v1'
+        foreign_author = self.message(40, content, sender=10)
+        history_dump = self.message(41, '20 | 2026-12-05 | я: запись\n' + content, sender=fixtures.SELF, out=True)
+        mismatched_bases = self.message(42, content + '\nЭндпоинт: https://elsewhere.example.net/v1',
+                                       sender=fixtures.SELF, out=True)
+        for post in (foreign_author, history_dump, mismatched_bases):
+            self.assertEqual(published_post_pairs(post, fixtures.SELF), [])
 
     async def test_short_api_reply_uses_quoted_list_and_deduplicates_providers(self):
         self.chat.forum = True

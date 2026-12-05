@@ -19,7 +19,7 @@ from .voice import CallUnavailable, MAX_VOICE_BYTES, MAX_VOICE_SECONDS
 from .session_guard import SessionGuard, GuardPolicyError, SECURITY_PEER, security_message
 from .telegram_api_checks import TelegramApiChecks
 from .privacy import redact_credentials
-from .topic_api_keys import configure_topic_key, topic_keys
+from .topic_api_keys import configure_topic_key, keys_from_topic_posts, topic_keys
 from .telegram_format import telegram_text
 
 REPLY_PRESENCE_REFRESH_SECONDS = 2
@@ -695,7 +695,7 @@ class Telegram:
                 'restricted_until': max(deadlines) if deadlines and all(deadlines) else None}
 
     async def send(self, contact_id, text, *, manual=False, immediate=False, before_dispatch=None, reply_to=None,
-                   published_api=None):
+                   published_api=None, topic_post_keys=None):
         if not self.ready():
             raise ValueError("Telegram не подключён")
         if contact_id < 0 and not manual:
@@ -727,11 +727,17 @@ class Telegram:
             self.require_unblocked(contact_id)
             if before_dispatch:
                 before_dispatch()
-            if published_api and contact_id < 0:
+            keys = []
+            if topic_post_keys and contact_id < 0 and reply_to:
+                topic, urls, posts, since = topic_post_keys
+                keys = await keys_from_topic_posts(self, peer, contact_id, topic, reply_to, posts, urls, since)
+                if not keys:
+                    text = 'Публикация с ключом больше недоступна.'
+            elif published_api and contact_id < 0:
                 topic, urls = published_api
                 keys = topic_keys(self.store, contact_id, topic, urls)
-                if keys:
-                    text += '\n\n' + '\n'.join(f'{base}\nAPI-ключ: `{key}`' for base, key in keys[:3])
+            if keys:
+                text += '\n\n' + '\n'.join(f'{base}\nAPI-ключ: `{key}`' for base, key in keys[:3])
             text, entities = (text, []) if manual else telegram_text(text)
             request = functions.messages.SendMessageRequest(
                 peer=peer, message=text, entities=entities, no_webpage=True,

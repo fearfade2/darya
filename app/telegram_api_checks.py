@@ -19,7 +19,7 @@ from .group_api_search import (
     search_topic_apis,
 )
 from .group_conversation import topic_root_reply
-from .topic_api_keys import topic_keys
+from .topic_api_keys import api_base, matches_topic_api, published_post_pairs, topic_keys, topic_posts_enabled
 from .websites import _public_ip
 
 
@@ -32,6 +32,7 @@ SHORT_DETAILS = re.compile(r'(?:эндпоинт\w*\s+(?:и\s+)?(?:api|апи)|'
                            r'(?:api|апи)\s+(?:и\s+)?эндпоинт\w*)[\s.!?]*', re.I)
 ONLY_WORKING = re.compile(r'\bтолько\s+(?:рабоч\w*|работающ\w*|доступн\w*)\b', re.I)
 CHECK_ALL = re.compile(r'\bпроверь(?:те)?\s+все\b', re.I)
+KEY_TARGET = re.compile(r'\b(?:от|для)\s+([a-z][a-z0-9._-]{1,39})(?![a-z0-9._-])', re.I)
 MAX_ENDPOINTS = 4
 MAX_ALL_ENDPOINTS = 12
 GLOBAL_IPV6 = ipaddress.ip_network('2000::/3')
@@ -123,6 +124,35 @@ class TelegramApiChecks:
         posts = await self.telegram.client.get_messages(chat, ids=ids)
         return [post for post in posts if in_api_topic(chat, source, post, since) and post.id in ids]
 
+    async def key_source_posts(self, chat, source, reply, since, urls, command):
+        tg = self.telegram
+        preferred = []
+        if in_api_topic(chat, source, reply, since):
+            preferred = [reply, *await self.referenced_posts(chat, source, reply, since)]
+        label = KEY_TARGET.search(command) if not urls else None
+        term = label[1].casefold() if label else ''
+        found = {}
+
+        def consider(post):
+            for base, _ in published_post_pairs(post, tg.account_id):
+                if matches_topic_api(base, urls) and (not term or term in post.message.casefold()):
+                    found.setdefault(base, post.id)
+
+        for post in preferred:
+            consider(post)
+        def all_targets_found():
+            return bool(urls) and all(any(matches_topic_api(base, (url,)) for base in found) for url in urls)
+
+        if not found or urls and not all_targets_found():
+            async for post in api_history(tg.client, chat, source, since):
+                consider(post)
+                if len(found) >= 3 or all_targets_found():
+                    break
+        if not urls and len(found) != 1:
+            return (), ()
+        selected = tuple(list(found)[:3])
+        return tuple(dict.fromkeys(found[base] for base in selected)), selected
+
     async def details(self, chat, source, reply, since, search, command, *, only_reply=False):
         video, own_posts = search or (bool(VIDEO.search(command)), False)
         prefix = api_message_prefix(chat, source)
@@ -176,8 +206,9 @@ class TelegramApiChecks:
         check_limit = MAX_ALL_ENDPOINTS if CHECK_ALL.search(command) else MAX_ENDPOINTS
         short_details = bool(SHORT_DETAILS.fullmatch(command))
         replying = event.is_reply and not topic_root_reply(source)
+        source_access = event.is_group and topic_posts_enabled(tg.store, event.chat_id, api_topic(None, source) or 1)
         key_request = bool(event.is_group and SEARCH.match(command) and ASK_KEY.search(command)
-                           and (API.search(command) or replying))
+                           and (API.search(command) or replying or source_access))
         follow_up = replying and (SEARCH.match(command) and (API.search(command) or ASK_KEY.search(command))
                                   or FIND_ABOVE.search(command))
         if (not (check or search is not None or follow_up or short_details or key_request)
@@ -188,7 +219,7 @@ class TelegramApiChecks:
                 or tg.store.dialog_blocked(event.chat_id) or tg.store.dialog_blocked(sender.id)):
             return False
         has_target = bool(API.search(command) or THESE.match(command) or message_urls(source))
-        if not (has_target or replying):
+        if not (has_target or replying or key_request):
             return False
         direct = ((address and not text.lstrip().startswith('@') and settings['group_names_enabled'])
                   or (event.mentioned and settings['group_mentions_enabled']))
@@ -196,7 +227,7 @@ class TelegramApiChecks:
         if (event.is_group and not direct and not
                 (reply and reply.sender_id == tg.account_id and settings['group_replies_enabled'])):
             return False
-        if not has_target and not (reply and (API.search(reply.message or '') or message_urls(reply))):
+        if not (has_target or key_request) and not (reply and (API.search(reply.message or '') or message_urls(reply))):
             return False
         if not (check or short_details or key_request) and search is None and not (
             reply and (API.search(reply.message or '') or any(api_endpoint_urls(reply)))
@@ -221,6 +252,7 @@ class TelegramApiChecks:
         reset = tg.store.rows('SELECT started FROM dialog_contexts WHERE contact_id=? AND sender_id=0', (event.chat_id,))
         async with self.slots:
             published_api = None
+            topic_post_keys = None
             try:
                 async with asyncio.timeout(15):
                     chat = await event.get_chat()
@@ -237,12 +269,20 @@ class TelegramApiChecks:
                             origin = source if direct_key else SimpleNamespace(message=answer, entities=[])
                             urls = tuple(api_endpoint_urls(origin, explicit=True))
                             topic = api_topic(chat, source)
-                            if (urls or direct_key) and topic_keys(tg.store, event.chat_id, topic, urls):
+                            if source_access and getattr(chat, 'forum', False) and (urls or direct_key or key_request):
+                                bases = tuple(dict.fromkeys(base for url in urls if (base := api_base(url))))
+                                post_ids, selected = await self.key_source_posts(chat, source, reply, since, bases, command)
+                                if post_ids:
+                                    topic_post_keys = (topic, selected, post_ids, since)
+                                    if not answer:
+                                        answer = 'Вот ключ из моей публикации в этой теме.'
+                            if not topic_post_keys and (urls or direct_key) and topic_keys(tg.store, event.chat_id, topic, urls):
                                 published_api = (topic, urls)
                                 if not answer:
                                     answer = 'API-ключ, опубликованный для этой темы.'
-                            elif direct_key:
-                                answer = 'Укажи адрес API или ответь на его сообщение. Выдаю ключи, опубликованные для этой темы.'
+                            elif not topic_post_keys and key_request:
+                                note = 'Не нашла подходящий ключ в своих публикациях в этой теме. Укажи адрес API или ответь на пост с ним.'
+                                answer = answer + '\n\n' + note if answer else note
             except (TimeoutError, errors.RPCError, OSError):
                 answer = 'Не смогла прочитать исходное сообщение в Telegram.'
             else:
@@ -251,8 +291,13 @@ class TelegramApiChecks:
             settings = tg.store.settings()
             if (tg.store.scope_active(scope) and not tg.store.dialog_blocked(event.chat_id)
                     and settings['enabled'] and (not event.is_group or settings['group_enabled'])):
-                await tg.send(event.chat_id, answer[:2500] if published_api else answer[:3800],
-                              immediate=True, reply_to=event.id, **({'published_api': published_api} if published_api else {}))
+                shared = {}
+                if topic_post_keys:
+                    shared['topic_post_keys'] = topic_post_keys
+                elif published_api:
+                    shared['published_api'] = published_api
+                await tg.send(event.chat_id, answer[:2500] if shared else answer[:3800],
+                              immediate=True, reply_to=event.id, **shared)
         return True
 
     async def check_answer(self, urls, *, limit=MAX_ENDPOINTS, only_working=False):
