@@ -563,10 +563,12 @@ class Model:
 
     async def completion(self, messages, with_tools=True, overrides=None, owner=False, max_tokens=None,
                          temperature=None, json_object=False, background=False, allow_empty=False,
-                         max_seconds=MAX_CHAT_SECONDS):
+                         max_seconds=MAX_CHAT_SECONDS, tool_schema=None):
         arguments = dict(with_tools=with_tools, overrides=overrides, owner=owner,
                          max_tokens=max_tokens, temperature=temperature, json_object=json_object,
                          allow_empty=allow_empty, background=background, max_seconds=max_seconds)
+        if tool_schema is not None:
+            arguments['tool_schema'] = tool_schema
         # Memory, monitoring and participation checks share one slot, leaving
         # another available for a real reply. Waiting requests are cancellable.
         if background:
@@ -627,9 +629,11 @@ class Model:
 
     async def _completion(self, messages, with_tools=True, overrides=None, owner=False, max_tokens=None,
                           temperature=None, json_object=False, allow_empty=False, background=False,
-                          max_seconds=MAX_CHAT_SECONDS):
+                          max_seconds=MAX_CHAT_SECONDS, tool_schema=None):
         arguments = dict(with_tools=with_tools, owner=owner, max_tokens=max_tokens,
                          temperature=temperature, json_object=json_object)
+        if tool_schema is not None:
+            arguments['tool_schema'] = tool_schema
         deadline = time.monotonic() + max_seconds
         # An explicit panel or vision probe tests only the requested connection.
         if overrides is not None:
@@ -673,7 +677,8 @@ class Model:
                     if not with_tools or not isinstance(calls, list):
                         raise ModelUnavailable('Провайдер вернул неподдерживаемый вызов инструмента')
                     try:
-                        available_tools = {tool['function']['name'] for tool in (TOOLS + OWNER_TOOLS if owner else TOOLS)}
+                        tools = tool_schema if tool_schema is not None else (TOOLS + OWNER_TOOLS if owner else TOOLS)
+                        available_tools = {tool['function']['name'] for tool in tools}
                         ids = set()
                         for call in calls:
                             if (not isinstance(call['id'], str) or not call['id'] or call['id'] in ids
@@ -713,7 +718,8 @@ class Model:
                                retry_after, getattr(last_error, 'status_code', None)) from None
 
     async def _provider_completion(self, messages, with_tools=True, overrides=None, owner=False, max_tokens=None,
-                                   temperature=None, json_object=False, connection=None, deadline=None, fail_fast=False):
+                                   temperature=None, json_object=False, connection=None, deadline=None, fail_fast=False,
+                                   tool_schema=None):
         settings, key = connection if connection is not None else self.connection(overrides)
         payload = dict(model=settings["ai_model"], messages=messages,
                        temperature=settings["temperature"] if temperature is None else temperature,
@@ -721,7 +727,7 @@ class Model:
         if json_object:
             payload['response_format'] = {'type':'json_object'}
         if with_tools:
-            payload["tools"] = TOOLS + OWNER_TOOLS if owner else TOOLS
+            payload["tools"] = tool_schema if tool_schema is not None else (TOOLS + OWNER_TOOLS if owner else TOOLS)
             payload["tool_choice"] = "auto"
         deadline = deadline if deadline is not None else time.monotonic() + MAX_CHAT_SECONDS
         for attempt in range(3):

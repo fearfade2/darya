@@ -43,7 +43,10 @@ class GroupAdminTests(unittest.IsolatedAsyncioTestCase):
         self.client.iter_messages.assert_called_once_with(self.chat, limit=500, max_id=450, reply_to=42)
         self.client.send_message.assert_awaited_once()
         answer = self.client.send_message.call_args.args[1]
-        self.assertIn('https://t.me/c/123/42/70', answer)
+        self.assertIn('Пост в теме', answer)
+        entities = self.client.send_message.call_args.kwargs['formatting_entities']
+        self.assertIn('https://t.me/c/123/42/70',
+                      [entity.url for entity in entities if isinstance(entity, types.MessageEntityTextUrl)])
         self.assertNotIn('/69', answer)
         self.assertNotIn('/68', answer)
         self.assertNotIn('SECRET', answer)

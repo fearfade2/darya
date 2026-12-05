@@ -122,7 +122,7 @@ class ApiEntry:
     source: str
 
     def format(self):
-        lines = [self.host]
+        lines = [f'**{self.host}**']
         if self.base:
             lines.append(f'Базовый URL API — {self.base}')
         if self.endpoints:
@@ -135,8 +135,8 @@ class ApiEntry:
         if self.models:
             lines.append('Модели из поста — ' + ', '.join(self.models[:5]))
         if self.docs:
-            lines.append('Документация — ' + self.docs)
-        lines.append('Источник — ' + self.source)
+            lines.append(f'[Документация]({self.docs})')
+        lines.append(f'[Пост в теме]({self.source})' if self.source.startswith('https://') else 'Источник — ' + self.source)
         return '\n'.join(lines)
 
 

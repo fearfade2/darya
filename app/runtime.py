@@ -80,6 +80,7 @@ class Runtime:
         self.model = Model(store)
         self.image_generator = ImageGenerator(self)
         self.telegram = Telegram(store, self.receive)
+        self.telegram.api_checks.model = self.model
         self.gifts = Gifts(store, self.telegram)
         self.hermes = Hermes(store)
         self.websites = Websites(store)

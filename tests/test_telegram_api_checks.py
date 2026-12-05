@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 from telethon import types
 
-from app.telegram_api_checks import ProbeResult, probe_endpoint, public_addresses
+from app.telegram_api_checks import ProbeResult, probe_catalog, probe_endpoint, public_addresses
 from app.group_api_search import api_entries, parse_api_search
 from app.privacy import redact_credentials
 from app.topic_api_keys import SOURCE_FIELD, configure_topic_key, keys_from_topic_posts, published_post_pairs, topic_keys
@@ -28,12 +28,29 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
                 patch('app.telegram_api_checks.httpx.AsyncClient', return_value=client) as factory:
             result = await probe_endpoint('https://api.example.net/v1/video?key=private')
         request, = requests
-        self.assertIn('требуется авторизация', result.text)
+        self.assertIn('Нужен ключ', result.text)
         self.assertEqual(str(request.url), 'https://93.184.216.34/v1/video')
         self.assertEqual(request.headers['host'], 'api.example.net')
         self.assertEqual(request.extensions['sni_hostname'], 'api.example.net')
         self.assertEqual(request.method, 'HEAD')
         factory.assert_called_once_with(trust_env=False, follow_redirects=False)
+
+    async def test_catalog_uses_read_only_get_and_detects_model_records(self):
+        requests = []
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(200, json={'data': [{'id': 'demo-model'}]})
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        with patch('app.telegram_api_checks.public_addresses',
+                   return_value=[ipaddress.ip_address('93.184.216.34')]), \
+                patch('app.telegram_api_checks.httpx.AsyncClient', return_value=client):
+            result = await probe_catalog('https://api.example.net/v1', 'test-catalog-credential')
+        request, = requests
+        self.assertEqual(request.method, 'GET')
+        self.assertEqual(request.url.path, '/v1/models')
+        self.assertEqual(request.headers['authorization'], 'Bearer test-catalog-credential')
+        self.assertTrue(result.verified)
+        self.assertNotIn('test-catalog-credential', result.text)
 
     async def test_blocks_mixed_resolution_to_public_and_private_addresses(self):
         import asyncio
@@ -214,8 +231,8 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_working_omits_failed_checks_and_does_not_claim_generation(self):
         urls = ['https://good.example.net/v1', 'https://bad.example.net/v1/videos']
-        with patch('app.telegram_api_checks.probe_endpoint', new=AsyncMock(side_effect=[
-                ProbeResult('успешный ответ', 200), ProbeResult('сервер ответил на HEAD', 404)])):
+        with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(side_effect=[
+                ProbeResult('успешный ответ', 200, catalog=True), ProbeResult('каталог не найден', 404)])):
             answer = await self.tg.api_checks.check_answer(urls, only_working=True)
         self.assertIn('good.example.net', answer)
         self.assertNotIn('bad.example.net', answer)
@@ -259,14 +276,13 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.tg.client.get_messages.side_effect = lambda chat, **kw: [source, foreign] if 'ids' in kw else []
         self.tg.send = AsyncMock(return_value=61)
 
-        with patch('app.telegram_api_checks.probe_endpoint', new=AsyncMock(return_value=ProbeResult('адрес отвечает', 200))) as probe:
+        with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(return_value=ProbeResult('адрес отвечает', 200))) as probe:
             await self.tg.on_message(event)
             await self.tg.on_message(event)
-        probe.assert_awaited_once_with('https://api.example.net/v1/video')
+        probe.assert_awaited_once_with('https://api.example.net/v1', '')
         self.tg.send.assert_awaited_once()
         self.assertEqual(self.tg.send.call_args.kwargs['reply_to'], 60)
         self.assertNotIn('private', self.tg.send.call_args.args[1])
-        self.rt.model.completion.assert_not_awaited()
 
     async def test_new_private_contact_can_check_a_link(self):
         sender = types.User(20, first_name='Участник')
@@ -276,7 +292,37 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
                                 is_reply=False, is_group=False, is_private=True,
                                 get_sender=AsyncMock(return_value=sender), get_chat=AsyncMock(return_value=sender))
         self.tg.send = AsyncMock(return_value=12)
-        with patch('app.telegram_api_checks.probe_endpoint', new=AsyncMock(return_value=ProbeResult('адрес отвечает', 200))) as probe:
+        with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(return_value=ProbeResult('адрес отвечает', 200))) as probe:
             await self.tg.on_message(event)
-        probe.assert_awaited_once_with('https://api.example.net/v1')
-        self.tg.send.assert_awaited_once()
+            message.id = event.id = 12
+            await self.tg.on_message(event)
+            await self.tg.on_message(event)
+        self.assertEqual(probe.await_count, 2)
+        probe.assert_awaited_with('https://api.example.net/v1', '')
+        self.assertEqual(self.tg.send.await_count, 2)
+
+    async def test_agent_calls_tool_and_writes_response_from_fresh_results(self):
+        tool = {'id': 'use-tool', 'type': 'function',
+                'function': {'name': 'verify_api', 'arguments': '{"ids":[1]}'}}
+        self.rt.model.completion.side_effect = [
+            {'tool_calls': [tool]}, {'content': '{"intro":"Есть результат по каталогу."}'},
+            {'tool_calls': [tool]}, {'content': '{"intro":"Повторила проверку."}'},
+        ]
+        base = 'https://api.example.net/v1'
+        urls = [base, base + '/videos', base + '/images/generations']
+        with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(side_effect=[
+                ProbeResult('Каталог моделей доступен · найдено 6', 200, catalog=True),
+                ProbeResult('Лимит запросов исчерпан', 429)])) as probe:
+            answer = await self.tg.api_checks.check_answer(urls, keys={base: 'private-test-key123'})
+            again = await self.tg.api_checks.check_answer(urls)
+        self.assertEqual(probe.await_count, 2)
+        self.assertIn('Есть результат по каталогу.', answer)
+        self.assertIn('найдено 6', answer)
+        self.assertIn('Повторила проверку.', again)
+        self.assertIn('Лимит запросов исчерпан', again)
+        self.assertEqual(answer.count('**api.example.net**'), 1)
+        plan, draft, _, _ = self.rt.model.completion.await_args_list
+        self.assertEqual(plan.kwargs['tool_schema'][0]['function']['name'], 'verify_api')
+        facts = next(row['content'] for row in draft.args[0] if row['role'] == 'tool')
+        self.assertIn('найдено 6', facts)
+        self.assertNotIn('private-test-key123', str(self.rt.model.completion.await_args_list))
