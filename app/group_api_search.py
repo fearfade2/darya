@@ -11,6 +11,7 @@ from .group_conversation import topic_id
 HISTORY_LIMIT = 500
 API = re.compile(r'\b(?:api|апи|апиш\w*|эндпоинт\w*)\b', re.I)
 VIDEO = re.compile(r'видео|(?:^|[^a-z])(?:video|veo[23]?|kling|hunyuanvideo|hailuo)(?:[^a-z]|$)', re.I)
+IMAGE = re.compile(r'\b(?:фото\w*|картинк\w*|изображени\w*|images?|text-to-image)\b', re.I)
 SEARCH = re.compile(r'^\s*(?:найди|поищи|посмотри|покажи|дай|скинь|пришли|покидай|где)\b', re.I)
 IN_TOPIC = re.compile(
     r'\b(?:тут|здесь|в эт(?:ой теме|ом чате|ой группе|ом форуме)|'
@@ -18,6 +19,7 @@ IN_TOPIC = re.compile(
     r'которые?\s+(?:ты\s+)?(?:давал\w*|скидывал\w*|скинул\w*|кидал\w*|присылал\w*|прислал\w*|публиковал\w*))\b', re.I)
 SELF_POSTS = re.compile(
     r'\bты\s+(?:давал\w*|скидывал\w*|скинул\w*|кидал\w*|присылал\w*|прислал\w*|публиковал\w*)\b', re.I)
+EXTERNAL_SEARCH = re.compile(r'\b(?:в интернете|в сети|в гугле|в яндексе|на сайте|веб[- ]поиск)\b', re.I)
 URL = re.compile(r'https?://[^\s<>"`«»]+', re.I)
 PRIVATE_PATH = re.compile(r'(?:^|[/.])(?:sk-|gh[pousr]_|eyJ)[\w.-]{12,}|[A-Za-z0-9_-]{48,}', re.I)
 HTTP_ROUTE = re.compile(r'\b(POST|GET|PUT|PATCH|DELETE)\s+`?(https?://[^\s`<>"»]+|/[a-z0-9_./{}-]+)', re.I)
@@ -30,11 +32,20 @@ AGNES_DOCS = 'https://github.com/AgnesAI-Labs/skills/blob/main/agnes-ai-models/S
 DOC_PATH = re.compile(r'/(?:docs|wiki|blob)(?:/|$)', re.I)
 
 
-def parse_api_search(text):
-    if not (SEARCH.search(text) and API.search(text)
-            and (IN_TOPIC.search(text) or 'https://t.me/' in text)):
+@dataclass(frozen=True)
+class ApiSearch:
+    video: bool
+    image: bool
+    own_posts: bool
+
+
+def parse_api_search(text, *, topic_default=False):
+    if not (SEARCH.search(text) and API.search(text)):
         return None
-    return bool(VIDEO.search(text)), bool(SELF_POSTS.search(text))
+    if not (IN_TOPIC.search(text) or 'https://t.me/' in text
+            or topic_default and not EXTERNAL_SEARCH.search(text)):
+        return None
+    return ApiSearch(bool(VIDEO.search(text)), bool(IMAGE.search(text)), bool(SELF_POSTS.search(text)))
 
 
 def message_urls(message):
@@ -134,7 +145,7 @@ def api_models(text):
     return tuple(model for model in models if not PRIVATE_PATH.search(model))
 
 
-def api_entries(post, prefix='', *, video=False):
+def api_entries(post, prefix='', *, video=False, image=False):
     text = post.message or ''
     urls = list(dict.fromkeys(url for url in api_endpoint_urls(post, video) if len(url) <= 180
                              and not DOC_PATH.search(urlsplit(url).path)
@@ -167,6 +178,9 @@ def api_entries(post, prefix='', *, video=False):
         else:
             endpoints = tuple(operations.values())
         model_text = text if len(hosts) == 1 else '\n'.join(line for line in text.splitlines() if host in line)
+        media = '\n'.join((model_text, *addresses, *endpoints))
+        if (video and not VIDEO.search(media)) or (image and not IMAGE.search(media)):
+            continue
         yield ApiEntry(host, base, endpoints, api_models(model_text), docs, link)
 
 
@@ -192,17 +206,24 @@ async def api_history(client, chat, source, since):
             yield message
 
 
-async def search_topic_apis(client, chat, source, *, video, own_posts, account_id, since=0):
+async def search_topic_apis(client, chat, source, *, video, own_posts, account_id, image=False, since=0):
     found = {}
     prefix = api_message_prefix(chat, source)
     async for message in api_history(client, chat, source, since):
         if own_posts and not (message.out or message.sender_id == account_id):
             continue
-        add_api_entries(found, api_entries(message, prefix, video=video))
+        add_api_entries(found, api_entries(message, prefix, video=video, image=image))
         if sum(bool(entry.endpoints) for entry in found.values()) >= 4:
             break
     place = 'в этой теме' if getattr(chat, 'forum', False) else 'в этом чате'
-    subject = 'API для генерации видео' if video else 'API'
+    if video and image:
+        subject = 'API для генерации видео и изображений'
+    elif video:
+        subject = 'API для генерации видео'
+    elif image:
+        subject = 'API для генерации изображений'
+    else:
+        subject = 'API'
     if not found:
         return f'Не нашла {subject} {place} в последних {HISTORY_LIMIT} сообщениях.'
     return f'Нашла {subject} {place}.\n\n' + format_api_entries(found, 4)

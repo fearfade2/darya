@@ -8,7 +8,7 @@ import httpx
 from telethon import types
 
 from app.telegram_api_checks import ProbeResult, probe_endpoint, public_addresses
-from app.group_api_search import api_entries
+from app.group_api_search import api_entries, parse_api_search
 from app.privacy import redact_credentials
 from app.topic_api_keys import SOURCE_FIELD, configure_topic_key, keys_from_topic_posts, published_post_pairs, topic_keys
 from tests import test_group_conversation as fixtures
@@ -71,6 +71,56 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         summary = next(api_entries(agnes)).format()
         self.assertIn('Видео — POST https://apihub.agnes-ai.com/v1/videos', summary)
         self.assertIn('Изображения — POST https://apihub.agnes-ai.com/v1/images/generations', summary)
+
+    def test_api_topic_default_respects_explicit_web_search(self):
+        phrase = 'найди апи для генерации видео и фото'
+        self.assertIsNone(parse_api_search(phrase))
+        self.assertIsNone(parse_api_search(phrase + ' в интернете', topic_default=True))
+        local = parse_api_search(phrase, topic_default=True)
+        self.assertTrue(local.video and local.image)
+
+    async def test_plain_media_api_request_in_enabled_topic_does_not_use_model_or_background_jobs(self):
+        self.chat.forum = True
+        self.db.update_settings({SOURCE_FIELD: {f'{fixtures.CHAT}/42': fixtures.OWNER}})
+        exact = 'даша найди апи для генерации видео и фото'
+        posts = [
+            self.message(38, 'API для видео: https://api.video-only.example.net/v1'),
+            self.message(37, 'API для фото: https://api.photo-only.example.net/v1'),
+            self.message(36, 'API для видео и фото: https://api.media.example.net/v1'),
+            self.message(35, 'API для видео и фото: https://api.other-topic.example.net/v1'),
+        ]
+        for post in posts:
+            post.reply_to = types.MessageReplyHeader(reply_to_msg_id=43 if post.id == 35 else 42, forum_topic=True)
+
+        async def history():
+            for post in posts:
+                yield post
+
+        self.tg.client.iter_messages = Mock(side_effect=lambda *a, **k: history())
+        self.tg.send = AsyncMock(return_value=70)
+        self.rt.group_admin.dispatch = AsyncMock(side_effect=AssertionError('Should bypass the planner'))
+        self.rt.submit_job = AsyncMock(side_effect=AssertionError('Should not submit a background task'))
+        plain = self.event(60, exact)
+        plain.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        retry = self.event(62, exact, reply=61)
+        retry.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=61, reply_to_top_id=42, forum_topic=True)
+        outage = self.message(61, 'Сервис модели временно не отвечает.', sender=fixtures.SELF, out=True)
+        outage.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        retry.get_reply_message.return_value = outage
+
+        await self.tg.on_message(plain)
+        await self.tg.on_message(retry)
+
+        self.assertEqual(self.tg.send.await_count, 2)
+        for call in self.tg.send.await_args_list:
+            text = call.args[1]
+            self.assertIn('видео и изображений', text)
+            self.assertIn('https://api.media.example.net/v1', text)
+            for excluded in ('video-only', 'photo-only', 'other-topic'):
+                self.assertNotIn(excluded, text)
+        self.rt.group_admin.dispatch.assert_not_awaited()
+        self.rt.model.completion.assert_not_awaited()
+        self.rt.submit_job.assert_not_awaited()
 
     async def test_owner_can_publish_and_unpublish_key_for_one_topic(self):
         user = types.User(fixtures.OWNER, first_name='Владелец')

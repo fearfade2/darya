@@ -674,7 +674,8 @@ class GroupAdmin:
                     try:
                         async with asyncio.timeout(18):
                             result = await search_topic_apis(self.telegram.client, chat, event.message,
-                                video=api_search[0], own_posts=api_search[1], account_id=self.telegram.account_id,
+                                video=api_search.video, image=api_search.image, own_posts=api_search.own_posts,
+                                account_id=self.telegram.account_id,
                                 since=reset[0]['started'] if reset else 0)
                     except (TimeoutError, OSError, errors.RPCError):
                         result = 'Не смогла прочитать историю этой темы в Telegram. Попробуй чуть позже.'

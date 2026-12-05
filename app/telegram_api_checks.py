@@ -14,7 +14,7 @@ from telethon import errors, types, utils
 
 from .behavior import alias_names
 from .group_api_search import (
-    API, PRIVATE_PATH, SEARCH, VIDEO, add_api_entries, api_endpoint_urls, api_entries, api_history, api_topic,
+    API, IMAGE, PRIVATE_PATH, SEARCH, VIDEO, ApiSearch, add_api_entries, api_endpoint_urls, api_entries, api_history, api_topic,
     api_message_prefix, api_source_ids, format_api_entries, in_api_topic, message_urls, parse_api_search,
     search_topic_apis,
 )
@@ -154,23 +154,25 @@ class TelegramApiChecks:
         return tuple(dict.fromkeys(found[base] for base in selected)), selected
 
     async def details(self, chat, source, reply, since, search, command, *, only_reply=False):
-        video, own_posts = search or (bool(VIDEO.search(command)), False)
+        intent = search or ApiSearch(bool(VIDEO.search(command)), bool(IMAGE.search(command)), False)
+        requested = {'video': intent.video, 'image': intent.image}
         prefix = api_message_prefix(chat, source)
-        if in_api_topic(chat, source, reply, since):
+        prefer_reply = search is None or intent.own_posts or only_reply or ASK_KEY.search(command)
+        if prefer_reply and in_api_topic(chat, source, reply, since):
             posts = await self.referenced_posts(chat, source, reply, since)
-            reply_entries = list(api_entries(reply, prefix, video=video))
+            reply_entries = list(api_entries(reply, prefix, **requested))
             hosts = {entry.host for entry in reply_entries}
             found = {}
             for post in posts:
-                add_api_entries(found, api_entries(post, prefix, video=video), allowed_hosts=hosts)
+                add_api_entries(found, api_entries(post, prefix, **requested), allowed_hosts=hosts)
             add_api_entries(found, reply_entries)
             if found:
                 heading = 'Вот API и эндпоинты из сообщения, на которое ты ответил.'
                 return heading + '\n\n' + format_api_entries(found, 3 if only_reply else 4)
         if only_reply:
             return 'Ответь «эндпоинт и апи» на сообщение со списком API или с адресом нужного сервиса.'
-        return await search_topic_apis(self.telegram.client, chat, source, video=video, own_posts=own_posts,
-                                       account_id=self.telegram.account_id, since=since)
+        return await search_topic_apis(self.telegram.client, chat, source, own_posts=intent.own_posts,
+                                       account_id=self.telegram.account_id, since=since, **requested)
 
     async def urls(self, event, chat, source, reply, since, limit):
         urls = list(api_endpoint_urls(source, explicit=True))
@@ -201,12 +203,13 @@ class TelegramApiChecks:
         prefix = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
         address = re.match(r'^\s*(?:' + prefix + r')[,\s:]+', text, re.I) if prefix else None
         command = text[address.end():] if address else text.lstrip()
-        search = parse_api_search(command) if event.is_group else None
+        source_access = event.is_group and topic_posts_enabled(tg.store, event.chat_id, api_topic(None, source) or 1)
+        explicit_search = parse_api_search(command) if event.is_group else None
+        search = explicit_search or (parse_api_search(command, topic_default=True) if source_access else None)
         check = CHECK.match(command) or (search is not None and AND_CHECK.search(command))
         check_limit = MAX_ALL_ENDPOINTS if CHECK_ALL.search(command) else MAX_ENDPOINTS
         short_details = bool(SHORT_DETAILS.fullmatch(command))
         replying = event.is_reply and not topic_root_reply(source)
-        source_access = event.is_group and topic_posts_enabled(tg.store, event.chat_id, api_topic(None, source) or 1)
         key_request = bool(event.is_group and SEARCH.match(command) and ASK_KEY.search(command)
                            and (API.search(command) or replying or source_access))
         follow_up = replying and (SEARCH.match(command) and (API.search(command) or ASK_KEY.search(command))
@@ -262,7 +265,8 @@ class TelegramApiChecks:
                     if check:
                         urls = await self.urls(event, chat, source, reply, since, check_limit)
                     else:
-                        direct_key = key_request and not replying and search is None
+                        direct_key = (key_request and not replying and explicit_search is None
+                                      and not (search and (search.video or search.image)))
                         answer = '' if direct_key else await self.details(
                             chat, source, reply, since, search, command, only_reply=short_details)
                         if event.is_group and (key_request or short_details or ASK_KEY.search(command)):
