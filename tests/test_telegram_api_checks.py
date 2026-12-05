@@ -233,7 +233,7 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         urls = ['https://good.example.net/v1', 'https://bad.example.net/v1/videos']
         with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(side_effect=[
                 ProbeResult('успешный ответ', 200, catalog=True), ProbeResult('каталог не найден', 404)])):
-            answer = await self.tg.api_checks.check_answer(urls, only_working=True)
+            answer = (await self.tg.api_checks.check_answer(urls, only_working=True)).text
         self.assertIn('good.example.net', answer)
         self.assertNotIn('bad.example.net', answer)
         self.assertIn('Генерацию не запускала', answer)
@@ -313,8 +313,10 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(side_effect=[
                 ProbeResult('Каталог моделей доступен · найдено 6', 200, catalog=True),
                 ProbeResult('Лимит запросов исчерпан', 429)])) as probe:
-            answer = await self.tg.api_checks.check_answer(urls, keys={base: 'private-test-key123'})
-            again = await self.tg.api_checks.check_answer(urls)
+            report = await self.tg.api_checks.check_answer(urls, keys={base: 'private-test-key123'})
+            again = (await self.tg.api_checks.check_answer(urls)).text
+        answer = report.text
+        self.assertEqual(report.bases_with_keys, (base,))
         self.assertEqual(probe.await_count, 2)
         self.assertIn('Есть результат по каталогу.', answer)
         self.assertIn('найдено 6', answer)
@@ -326,3 +328,35 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         facts = next(row['content'] for row in draft.args[0] if row['role'] == 'tool')
         self.assertIn('найдено 6', facts)
         self.assertNotIn('private-test-key123', str(self.rt.model.completion.await_args_list))
+
+    async def test_check_result_attaches_only_unchanged_keys_from_successful_same_topic_services(self):
+        self.chat.forum = True
+        self.db.update_settings({SOURCE_FIELD: {f'{fixtures.CHAT}/42': fixtures.OWNER}})
+        good = 'https://good.example.net/v1'
+        bad = 'https://bad.example.net/v1'
+        demo = 'demo-test-key123'
+        rejected = 'demo-rejected456'
+        lookup = self.message(59, f'Нашла API.\n{good}\n{bad}\nhttps://t.me/c/123/42/20\nhttps://t.me/c/123/42/21',
+                              sender=fixtures.SELF, out=True)
+        accepted_post = self.message(20, f'API-ключ: {demo}\nЭндпоинт: {good}', sender=fixtures.SELF, out=True)
+        rejected_post = self.message(21, f'API-ключ: {rejected}\nЭндпоинт: {bad}', sender=fixtures.SELF, out=True)
+        for item in (lookup, accepted_post, rejected_post):
+            item.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        event = self.event(60, 'найди апи и проверь на работоспособность', reply=59)
+        event.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=59, reply_to_top_id=42, forum_topic=True)
+        event.get_reply_message.return_value = lookup
+        self.tg.client.get_messages.side_effect = lambda chat, **kw: [accepted_post, rejected_post] if 'ids' in kw else []
+        self.tg.send = AsyncMock(return_value=61)
+
+        with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(side_effect=[
+                ProbeResult('Каталог моделей доступен', 200, catalog=True), ProbeResult('Ключ не принят', 401)])) as probe:
+            await self.tg.on_message(event)
+
+        self.assertEqual([call.args for call in probe.await_args_list], [(good, demo), (bad, rejected)])
+        report = self.tg.send.call_args
+        attachment = report.kwargs['checked_topic_keys']
+        self.assertNotIn(demo, report.args[1])
+        self.assertNotIn(demo, str(self.rt.model.completion.await_args_list))
+        self.assertEqual(await attachment.resolve(self.tg, self.chat, fixtures.CHAT, 60), [(good, demo)])
+        accepted_post.message = f'API-ключ: demo-replaced789\nЭндпоинт: {good}'
+        self.assertEqual(await attachment.resolve(self.tg, self.chat, fixtures.CHAT, 60), [])

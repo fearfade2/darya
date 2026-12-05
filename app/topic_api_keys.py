@@ -2,6 +2,8 @@
 
 import re
 import time
+from dataclasses import dataclass
+from hashlib import sha256
 from urllib.parse import urlsplit
 
 from telethon import types, utils
@@ -71,6 +73,32 @@ def published_post_pairs(post, account_id):
 
 def matches_topic_api(base, urls):
     return not urls or any(target == base or target.startswith(base + '/') for target in urls)
+
+
+@dataclass(frozen=True)
+class CheckedTopicKeys:
+    topic: int
+    post_ids: tuple[int, ...]
+    since: float
+    fingerprints: dict[str, str]
+
+    @classmethod
+    def from_check(cls, topic, post_ids, since, bases, keys):
+        fingerprints = {base: sha256(keys[base].encode()).hexdigest() for base in bases}
+        return cls(topic, post_ids, since, fingerprints)
+
+    async def resolve(self, telegram, peer, chat_id, before_id):
+        if not topic_posts_enabled(telegram.store, chat_id, self.topic):
+            return []
+        targets = tuple(self.fingerprints)
+        keys = dict(await keys_from_topic_posts(
+            telegram, peer, chat_id, self.topic, before_id, self.post_ids, targets, self.since
+        ))
+        keys.update(topic_keys(telegram.store, chat_id, self.topic, targets))
+        if not topic_posts_enabled(telegram.store, chat_id, self.topic):
+            return []
+        return [(base, keys[base]) for base in targets if base in keys
+                and sha256(keys[base].encode()).hexdigest() == self.fingerprints[base]]
 
 
 async def keys_from_topic_posts(telegram, peer, chat_id, topic_id, before_id, post_ids, urls, since):

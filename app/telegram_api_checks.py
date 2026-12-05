@@ -23,7 +23,8 @@ from .group_api_search import (
 )
 from .group_conversation import topic_root_reply
 from .topic_api_keys import (
-    api_base, keys_from_topic_posts, matches_topic_api, published_post_pairs, topic_keys, topic_posts_enabled,
+    CheckedTopicKeys, api_base, keys_from_topic_posts, matches_topic_api, published_post_pairs, topic_keys,
+    topic_posts_enabled,
 )
 from .websites import _public_ip
 
@@ -68,6 +69,12 @@ class CheckTarget:
     host: str
     url: str
     catalog_base: str = ''
+
+
+@dataclass(frozen=True)
+class CheckReport:
+    text: str
+    bases_with_keys: tuple[str, ...] = ()
 
 
 def check_targets(urls):
@@ -198,7 +205,7 @@ class TelegramApiChecks:
         posts = await self.telegram.client.get_messages(chat, ids=ids)
         return [post for post in posts if in_api_topic(chat, source, post, since) and post.id in ids]
 
-    async def key_source_posts(self, chat, source, reply, since, urls, command):
+    async def key_source_posts(self, chat, source, reply, since, urls, command, *, history_seconds=None):
         tg = self.telegram
         preferred = []
         if in_api_topic(chat, source, reply, since):
@@ -218,10 +225,15 @@ class TelegramApiChecks:
             return bool(urls) and all(any(matches_topic_api(base, (url,)) for base in found) for url in urls)
 
         if not found or urls and not all_targets_found():
-            async for post in api_history(tg.client, chat, source, since):
-                consider(post)
-                if len(found) >= 3 or all_targets_found():
-                    break
+            try:
+                async with asyncio.timeout(history_seconds):
+                    async for post in api_history(tg.client, chat, source, since):
+                        consider(post)
+                        if len(found) >= 3 or all_targets_found():
+                            break
+            except TimeoutError:
+                if history_seconds is None:
+                    raise
         if not urls and len(found) != 1:
             return (), ()
         selected = tuple(list(found)[:3])
@@ -270,21 +282,24 @@ class TelegramApiChecks:
     async def check_keys(self, event, chat, source, reply, since, targets, command, source_access):
         bases = tuple(target.catalog_base for target in targets if target.catalog_base)
         if not event.is_group or not bases:
-            return {}
+            return {}, ()
         tg = self.telegram
         topic = api_topic(chat, source)
         keys = dict(topic_keys(tg.store, event.chat_id, topic, bases))
+        post_ids = ()
         if source_access and getattr(chat, 'forum', False):
             try:
-                async with asyncio.timeout(4):
-                    ids, selected = await self.key_source_posts(chat, source, reply, since, bases, command)
+                async with asyncio.timeout(8):
+                    post_ids, selected = await self.key_source_posts(
+                        chat, source, reply, since, bases, command, history_seconds=3
+                    )
                     for base, key in await keys_from_topic_posts(
-                        tg, chat, event.chat_id, topic, source.id, ids, selected, since
+                        tg, chat, event.chat_id, topic, source.id, post_ids, selected, since
                     ):
                         keys.setdefault(base, key)
             except (TimeoutError, errors.RPCError, OSError):
                 pass
-        return {base: key for base, key in keys.items() if base in bases}
+        return {base: key for base, key in keys.items() if base in bases}, post_ids
 
     async def handle(self, event, sender):
         tg, source = self.telegram, event.message
@@ -348,6 +363,7 @@ class TelegramApiChecks:
         async with self.slots:
             published_api = None
             topic_post_keys = None
+            checked_topic_keys = None
             try:
                 async with asyncio.timeout(15):
                     chat = await event.get_chat()
@@ -383,15 +399,24 @@ class TelegramApiChecks:
                 answer = 'Не смогла прочитать исходное сообщение в Telegram.'
             else:
                 if check:
-                    keys = await self.check_keys(event, chat, source, reply, since, check_targets(urls)[:check_limit],
-                                                 command, source_access)
-                    answer = await self.check_answer(urls, limit=check_limit,
-                                                     only_working=bool(ONLY_WORKING.search(command)), keys=keys)
+                    keys, post_ids = await self.check_keys(
+                        event, chat, source, reply, since, check_targets(urls)[:check_limit], command, source_access
+                    )
+                    report = await self.check_answer(urls, limit=check_limit,
+                                                     only_working=bool(ONLY_WORKING.search(command)), keys=keys,
+                                                     show_key_availability=source_access)
+                    answer = report.text
+                    if source_access and report.bases_with_keys:
+                        checked_topic_keys = CheckedTopicKeys.from_check(
+                            api_topic(chat, source), post_ids, since, report.bases_with_keys, keys
+                        )
             settings = tg.store.settings()
             if (tg.store.scope_active(scope) and not tg.store.dialog_blocked(event.chat_id)
                     and settings['enabled'] and (not event.is_group or settings['group_enabled'])):
                 shared = {}
-                if topic_post_keys:
+                if checked_topic_keys:
+                    shared['checked_topic_keys'] = checked_topic_keys
+                elif topic_post_keys:
                     shared['topic_post_keys'] = topic_post_keys
                 elif published_api:
                     shared['published_api'] = published_api
@@ -421,11 +446,12 @@ class TelegramApiChecks:
             results.extend(zip(batch, verified))
         return results
 
-    async def check_answer(self, urls, *, limit=MAX_ENDPOINTS, only_working=False, keys=None):
+    async def check_answer(self, urls, *, limit=MAX_ENDPOINTS, only_working=False, keys=None,
+                           show_key_availability=False):
         all_targets = check_targets(urls)
         candidates = all_targets[:limit]
         if not candidates:
-            return 'Не нашла адрес API. Пришли ссылку или ответь на сообщение с адресом.'
+            return CheckReport('Не нашла адрес API. Пришли ссылку или ответь на сообщение с адресом.')
         started = datetime.now(ZoneInfo(self.telegram.store.settings()['timezone'])).strftime('%H:%M:%S')
         messages = [
             {'role': 'system', 'content': 'Ты Даша. Пользователь попросил проверить API прямо сейчас. Вызови verify_api '
@@ -445,7 +471,8 @@ class TelegramApiChecks:
                         break
             except (KeyError, ValueError, TypeError):
                 continue
-        results = await self.run_checks([candidates[i - 1] for i in order], keys or {})
+        keys = keys or {}
+        results = await self.run_checks([candidates[i - 1] for i in order], keys)
         good = sum(result.verified for _, result in results)
         visible = [(target, result) for target, result in results if result.verified or not only_working]
         evidence = json.dumps({
@@ -477,6 +504,10 @@ class TelegramApiChecks:
         lines = [f'**Проверка API · {started}**', intro]
         for target, result in visible:
             lines += ['', f'**{target.host}**', result.text, f'[Адрес API]({target.url})']
+            if show_key_availability and result.verified and target.catalog_base not in keys:
+                lines.append('Подходящего ключа из этой темы нет.')
         if len(all_targets) > limit:
             lines += ['', f'Проверены первые {len(results)} сервисов из {len(all_targets)}.']
-        return '\n'.join(lines + ['', 'Генерацию не запускала.'])
+        confirmed = tuple(target.catalog_base for target, result in visible
+                          if result.verified and target.catalog_base in keys)
+        return CheckReport('\n'.join(lines + ['', 'Генерацию не запускала.']), confirmed)

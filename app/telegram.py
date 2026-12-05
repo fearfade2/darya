@@ -695,7 +695,7 @@ class Telegram:
                 'restricted_until': max(deadlines) if deadlines and all(deadlines) else None}
 
     async def send(self, contact_id, text, *, manual=False, immediate=False, before_dispatch=None, reply_to=None,
-                   published_api=None, topic_post_keys=None):
+                   published_api=None, topic_post_keys=None, checked_topic_keys=None):
         if not self.ready():
             raise ValueError("Telegram не подключён")
         if contact_id < 0 and not manual:
@@ -728,7 +728,17 @@ class Telegram:
             if before_dispatch:
                 before_dispatch()
             keys = []
-            if topic_post_keys and contact_id < 0 and reply_to:
+            if checked_topic_keys and contact_id < 0 and reply_to:
+                try:
+                    async with asyncio.timeout(5):
+                        keys = await checked_topic_keys.resolve(self, peer, contact_id, reply_to)
+                except (TimeoutError, errors.RPCError, OSError):
+                    keys = []
+                if keys:
+                    text += '\n\n**Ключи из моих публикаций в этой теме**'
+                else:
+                    text += '\n\nПубликации с ключами больше недоступны или ключи изменились после проверки.'
+            elif topic_post_keys and contact_id < 0 and reply_to:
                 topic, urls, posts, since = topic_post_keys
                 keys = await keys_from_topic_posts(self, peer, contact_id, topic, reply_to, posts, urls, since)
                 if not keys:
