@@ -658,6 +658,8 @@ class Model:
         if not ready:
             retry_after = min(self.provider_health[row['signature']]['retry_at'] for row in providers) - time.time()
             raise ModelUnavailable('Все API переписок временно недоступны; рабочее подключение будет проверено автоматически', retry_after)
+        if tool_schema is not None and self.active_provider:
+            ready.sort(key=lambda provider: provider['signature'] != self.active_provider)
         last_error = None
         for index, provider in enumerate(ready):
             remaining = deadline - time.monotonic()
@@ -665,6 +667,8 @@ class Model:
                 break
             provider_seconds = remaining if index == len(ready) - 1 else min(
                 MAX_PROVIDER_SECONDS, remaining / (len(ready) - index))
+            if tool_schema is not None and index == 0 and provider['signature'] == self.active_provider:
+                provider_seconds = max(provider_seconds, min(5, remaining * 0.6))
             trace = direct_model_request.get()
             if provider['id'] != 'primary' and trace and trace[2] is asyncio.current_task():
                 self.store.execute("UPDATE direct_requests SET fallback=1 WHERE chat_id=? AND batch_id=? AND fallback=0", trace[:2])

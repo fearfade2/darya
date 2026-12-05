@@ -40,6 +40,7 @@ CHECK_ALL = re.compile(r'\bпроверь(?:те)?\s+все\b', re.I)
 KEY_TARGET = re.compile(r'\b(?:от|для)\s+([a-z][a-z0-9._-]{1,39})(?![a-z0-9._-])', re.I)
 MAX_ENDPOINTS = 4
 MAX_ALL_ENDPOINTS = 12
+MAX_CATALOG_BYTES = 2 * 1024 * 1024
 GLOBAL_IPV6 = ipaddress.ip_network('2000::/3')
 CATALOG_BASE = re.compile(r'^(/(?:[a-z0-9._-]+/)*v1)(?=/|$)', re.I)
 VERIFY_TOOL = {'type': 'function', 'function': {
@@ -147,7 +148,7 @@ async def read_catalog(response):
     raw = bytearray()
     async for chunk in response.aiter_bytes(chunk_size=8192):
         raw.extend(chunk)
-        if len(raw) > 512_000:
+        if len(raw) > MAX_CATALOG_BYTES:
             return ProbeResult('Каталог слишком большой для проверки', 200)
     try:
         body = json.loads(raw)
@@ -402,12 +403,12 @@ class TelegramApiChecks:
         if self.model is None:
             return {}
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(11 if tool_schema else 7):
                 if tool_schema:
                     return await self.model.completion(messages, tool_schema=tool_schema, background=True,
-                                                       max_tokens=300, max_seconds=4)
+                                                       max_tokens=300, max_seconds=10)
                 return await self.model.completion(messages, with_tools=False, json_object=True, background=True,
-                                                   max_tokens=220, max_seconds=4)
+                                                   max_tokens=220, max_seconds=6, tool_schema=[])
         except (ValueError, TimeoutError):
             return {}
 
