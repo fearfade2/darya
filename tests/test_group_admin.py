@@ -47,7 +47,8 @@ class GroupAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('/69', answer)
         self.assertNotIn('/68', answer)
         self.assertNotIn('SECRET', answer)
-        self.assertNotIn('api.example.org', answer)
+        self.assertIn('Эндпоинт — https://api.example.org/video', answer)
+        self.assertIn('Базовый URL API — https://api.example.org', answer)
         self.rt.model.completion.assert_not_awaited()
 
     async def test_where_search_checks_posts_from_darya_and_reports_no_matches(self):

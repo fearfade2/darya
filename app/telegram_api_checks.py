@@ -12,7 +12,8 @@ from telethon import errors, types, utils
 
 from .behavior import alias_names
 from .group_api_search import (
-    API, VIDEO, api_endpoint_urls, api_history, api_message_prefix, in_api_topic, message_urls, parse_api_search,
+    API, PRIVATE_PATH, SEARCH, VIDEO, api_endpoint_urls, api_history, api_message_prefix,
+    api_source_ids, describe_api_post, in_api_topic, message_urls, parse_api_search, search_topic_apis,
 )
 from .group_conversation import topic_root_reply
 from .websites import _public_ip
@@ -21,7 +22,8 @@ from .websites import _public_ip
 CHECK = re.compile(r'^проверь(?:те)?\b', re.I)
 THESE = re.compile(r'^проверь(?:те)?\s+(?:их|эти|те|все)\b', re.I)
 AND_CHECK = re.compile(r'\bи\s+проверь(?:те)?\b', re.I)
-SECRET_PATH = re.compile(r'(?:^|/)(?:sk-|gh[pousr]_|eyJ)[\w.-]{12,}|[A-Za-z0-9_-]{64,}')
+FIND_ABOVE = re.compile(r'\b(?:выше\s+поищи|поищи\s+выше|найди\s+выше)\b', re.I)
+ASK_KEY = re.compile(r'\b(?:ключ\w*|api\s*key|сам[уо]\s+(?:api|апи))\b', re.I)
 MAX_ENDPOINTS = 4
 GLOBAL_IPV6 = ipaddress.ip_network('2000::/3')
 
@@ -43,7 +45,7 @@ async def probe_endpoint(url):
     parsed = urlsplit(url)
     try:
         if (parsed.scheme != 'https' or not parsed.hostname or parsed.port not in (None, 443)
-                or parsed.username is not None or SECRET_PATH.search(unquote(parsed.path))):
+                or parsed.username is not None or PRIVATE_PATH.search(unquote(parsed.path))):
             raise ValueError()
         async with asyncio.timeout(7):
             addresses = await public_addresses(parsed.hostname)
@@ -95,6 +97,27 @@ class TelegramApiChecks:
         self.slots = asyncio.Semaphore(2)
         self.cooldowns = {}
 
+    async def referenced_posts(self, chat, source, reply, since):
+        ids = api_source_ids(chat, source, reply)
+        if not ids:
+            return []
+        posts = await self.telegram.client.get_messages(chat, ids=ids)
+        return [post for post in posts if in_api_topic(chat, source, post, since) and post.id in ids]
+
+    async def details(self, chat, source, reply, since, search, command):
+        video, own_posts = search or (bool(VIDEO.search(command)), False)
+        prefix = api_message_prefix(chat, source)
+        if in_api_topic(chat, source, reply, since):
+            posts = await self.referenced_posts(chat, source, reply, since)
+            if not posts and list(api_endpoint_urls(reply)):
+                posts = [reply]
+            blocks = [describe_api_post(post, prefix, video=video) for post in posts
+                      if list(api_endpoint_urls(post, video))]
+            if blocks:
+                return 'Вот адреса и модели из этих сообщений.\n\n' + '\n\n'.join(blocks[:4])
+        return await search_topic_apis(self.telegram.client, chat, source, video=video, own_posts=own_posts,
+                                       account_id=self.telegram.account_id, since=since)
+
     async def urls(self, event, chat, source, reply, since):
         urls = list(api_endpoint_urls(source, explicit=True))
         if urls:
@@ -102,15 +125,9 @@ class TelegramApiChecks:
         client = self.telegram.client
         if in_api_topic(chat, source, reply, since):
             urls = list(api_endpoint_urls(reply, explicit=True))
-            if not urls and reply.sender_id == self.telegram.account_id and (reply.message or '').startswith('Нашла API'):
-                prefix = api_message_prefix(chat, source)
-                ids = [int(raw_id) for url in message_urls(reply)
-                       if prefix and (raw_id := url.removeprefix(prefix)) != url and re.fullmatch(r'[0-9]{1,10}', raw_id)
-                       and 0 < int(raw_id) < reply.id][:6]
-                if ids:
-                    for post in await client.get_messages(chat, ids=ids):
-                        if in_api_topic(chat, source, post, since) and post.id in ids:
-                            urls.extend(api_endpoint_urls(post))
+            if not urls and reply.sender_id == self.telegram.account_id:
+                for post in await self.referenced_posts(chat, source, reply, since):
+                    urls.extend(api_endpoint_urls(post))
             return urls
         if event.is_group and not event.is_reply:
             video = bool(VIDEO.search(source.message or ''))
@@ -130,15 +147,18 @@ class TelegramApiChecks:
         prefix = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
         address = re.match(r'^\s*(?:' + prefix + r')[,\s:]+', text, re.I) if prefix else None
         command = text[address.end():] if address else text.lstrip()
-        search_and_check = event.is_group and AND_CHECK.search(command) and parse_api_search(command) is not None
-        if (not (CHECK.match(command) or search_and_check) or not isinstance(sender, types.User) or sender.bot
+        search = parse_api_search(command) if event.is_group else None
+        check = CHECK.match(command) or (search is not None and AND_CHECK.search(command))
+        replying = event.is_reply and not topic_root_reply(source)
+        follow_up = replying and (SEARCH.match(command) and (API.search(command) or ASK_KEY.search(command))
+                                  or FIND_ABOVE.search(command))
+        if (not (check or search is not None or follow_up) or not isinstance(sender, types.User) or sender.bot
                 or source.fwd_from or source.via_bot_id or source.edit_date or not source.date
                 or abs(time.time() - source.date.timestamp()) > 300
                 or not settings['enabled'] or event.is_group and not settings['group_enabled']
                 or tg.store.dialog_blocked(event.chat_id) or tg.store.dialog_blocked(sender.id)):
             return False
         has_target = bool(API.search(command) or THESE.match(command) or message_urls(source))
-        replying = event.is_reply and not topic_root_reply(source)
         if not (has_target or replying):
             return False
         direct = ((address and not text.lstrip().startswith('@') and settings['group_names_enabled'])
@@ -149,6 +169,10 @@ class TelegramApiChecks:
             return False
         if not has_target and not (reply and (API.search(reply.message or '') or message_urls(reply))):
             return False
+        if not check and search is None and not (
+            reply and (API.search(reply.message or '') or any(api_endpoint_urls(reply)))
+        ):
+            return False
         if event.is_private and sender.id == event.chat_id:
             name = ' '.join(filter(None, (sender.first_name, sender.last_name))) or 'Собеседник'
             tg.store.upsert_contact(sender.id, name, sender.username or '')
@@ -157,12 +181,13 @@ class TelegramApiChecks:
 
         now = time.monotonic()
         self.cooldowns = {key: value for key, value in self.cooldowns.items() if value[0] > now}
-        last = self.cooldowns.get(sender.id)
+        cooldown_key = (sender.id, bool(check))
+        last = self.cooldowns.get(cooldown_key)
         if last and last[1] == (event.chat_id, event.id):
             return True
-        if last or self.slots.locked():
+        if (last and check) or self.slots.locked():
             return True
-        self.cooldowns[sender.id] = (now + 30, (event.chat_id, event.id))
+        self.cooldowns[cooldown_key] = (now + 30, (event.chat_id, event.id))
         scope = tg.store.dialog_scope(event.chat_id, 0)
         reset = tg.store.rows('SELECT started FROM dialog_contexts WHERE contact_id=? AND sender_id=0', (event.chat_id,))
         async with self.slots:
@@ -171,20 +196,29 @@ class TelegramApiChecks:
                     chat = await event.get_chat()
                     if chat is None or utils.get_peer_id(chat) != event.chat_id:
                         return True
-                    urls = await self.urls(event, chat, source, reply, reset[0]['started'] if reset else 0)
+                    since = reset[0]['started'] if reset else 0
+                    if check:
+                        urls = await self.urls(event, chat, source, reply, since)
+                    else:
+                        answer = await self.details(chat, source, reply, since, search, command)
+                        if ASK_KEY.search(command):
+                            answer += '\n\nДля авторизации используй свой API-ключ от провайдера.'
             except (TimeoutError, errors.RPCError, OSError):
                 answer = 'Не смогла прочитать исходное сообщение в Telegram.'
             else:
-                endpoints = list(dict.fromkeys(urls))[:MAX_ENDPOINTS]
-                if endpoints:
-                    results = await asyncio.gather(*(probe_endpoint(url) for url in endpoints))
-                    lines = [f'• {urlsplit(url).hostname} — {result}' for url, result in zip(endpoints, results)]
-                    answer = '\n'.join(['Проверила доступность адресов:', *lines, '',
-                                        'Проверка показывает ответ сервера. Для проверки генерации обычно нужен ключ.'])
-                else:
-                    answer = 'Не нашла адрес API. Пришли ссылку или ответь на сообщение с адресом.'
+                if check:
+                    answer = await self.check_answer(urls)
             settings = tg.store.settings()
             if (tg.store.scope_active(scope) and not tg.store.dialog_blocked(event.chat_id)
                     and settings['enabled'] and (not event.is_group or settings['group_enabled'])):
-                await tg.send(event.chat_id, answer, immediate=True, reply_to=event.id)
+                await tg.send(event.chat_id, answer[:3800], immediate=True, reply_to=event.id)
         return True
+
+    async def check_answer(self, urls):
+        endpoints = list(dict.fromkeys(urls))[:MAX_ENDPOINTS]
+        if not endpoints:
+            return 'Не нашла адрес API. Пришли ссылку или ответь на сообщение с адресом.'
+        results = await asyncio.gather(*(probe_endpoint(url) for url in endpoints))
+        lines = [f'• {url} — {result}' for url, result in zip(endpoints, results)]
+        return '\n'.join(['Проверила доступность адресов:', *lines, '',
+                          'Проверка показывает ответ сервера. Для проверки генерации обычно нужен ключ.'])

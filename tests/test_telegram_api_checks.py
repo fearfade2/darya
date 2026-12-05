@@ -8,6 +8,7 @@ import httpx
 from telethon import types
 
 from app.telegram_api_checks import probe_endpoint, public_addresses
+from app.group_api_search import describe_api_post
 from tests import test_group_conversation as fixtures
 
 
@@ -46,6 +47,41 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
     asyncTearDown = fixtures.GroupConversationTests.asyncTearDown
     message = fixtures.GroupConversationTests.message
     event = fixtures.GroupConversationTests.event
+
+    def test_base_urls_do_not_become_guessed_generation_endpoints(self):
+        unknown = self.message(70, 'API https://api.example.net/v1\nmodel: grok-imagine-video')
+        summary = describe_api_post(unknown)
+        self.assertIn('Базовый URL API — https://api.example.net/v1', summary)
+        self.assertIn('Точный эндпоинт в посте не указан.', summary)
+        self.assertIn('grok-imagine-video', summary)
+        agnes = self.message(71, 'API https://apihub.agnes-ai.com/v1\nagnes-video-2.5')
+        summary = describe_api_post(agnes)
+        self.assertIn('Видео — POST https://apihub.agnes-ai.com/v1/videos', summary)
+        self.assertIn('Изображения — POST https://apihub.agnes-ai.com/v1/images/generations', summary)
+
+    async def test_follow_up_from_non_admin_gives_api_and_endpoint_from_original_post(self):
+        self.chat.forum = True
+        event = self.event(60, 'дай именно саму api из тех которые ты давала', reply=59)
+        event.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=59, reply_to_top_id=42, forum_topic=True)
+        darya = self.message(59, 'Нашла API.\nhttps://t.me/c/123/42/20', sender=fixtures.SELF, out=True)
+        source = self.message(20, 'API https://api.example.net/v1?key=private\nPOST /v1/videos\n'
+                              'Модели agnes-video-2.5\nAuthorization: Bearer sk-myprivatevalue00')
+        for item in (darya, source):
+            item.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        event.get_reply_message.return_value = darya
+        self.tg.client.get_messages.side_effect = lambda chat, **kw: [source] if 'ids' in kw else []
+        self.tg.send = AsyncMock(return_value=61)
+
+        await self.tg.on_message(event)
+
+        self.tg.send.assert_awaited_once()
+        answer = self.tg.send.call_args.args[1]
+        self.assertIn('Базовый URL API — https://api.example.net/v1', answer)
+        self.assertIn('Эндпоинт — POST https://api.example.net/v1/videos', answer)
+        self.assertIn('agnes-video-2.5', answer)
+        self.assertIn('https://t.me/c/123/42/20', answer)
+        self.assertNotIn('private', answer)
+        self.rt.model.completion.assert_not_awaited()
 
     async def test_non_admin_checks_original_posts_from_daryas_search_result(self):
         self.chat.forum = True
