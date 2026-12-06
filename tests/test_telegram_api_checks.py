@@ -474,6 +474,9 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
                                    get_sender=AsyncMock(return_value=sender), get_chat=AsyncMock(return_value=sender))
 
         self.tg.send = AsyncMock(side_effect=[21, 22, 23, 24, 25])
+        self.rt.model.completion.side_effect = [
+            {}, {}, self.tool_step('send_api_sample', {}), self.tool_step('send_api_sample', {}),
+        ]
         catalog = ProbeResult('Каталог моделей доступен · найдено 2', 200, catalog=True,
                               model_ids=('demo/first', 'demo/second'), model_count=2)
         with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(return_value=catalog)), \
@@ -485,6 +488,7 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('Привет!', self.tg.send.call_args.args[1])
             await self.tg.on_message(private(13, 'проверь запросом: привет'))
             self.tg.api_checks = TelegramApiChecks(self.tg)
+            self.tg.api_checks.model = self.rt.model
             await self.tg.on_message(private(14, 'да из прошлой проверки'))
             self.assertEqual(sample.await_count, 1)
             self.assertIn('Пришли API-ключ отдельным сообщением', self.tg.send.call_args.args[1])
@@ -497,6 +501,41 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.rows('SELECT prompt FROM api_pending_samples'), [])
         self.assertNotIn(key, repr(self.db.context_history(20)))
         self.assertNotIn('demo-fresh-credential', repr(self.db.context_history(20)))
+
+    async def test_compound_request_gives_agent_catalog_and_sample_tools_without_the_key(self):
+        sender = types.User(20, first_name='Участник')
+        base = 'https://api.example.net/v1'
+        key = 'sk-' + 'samplevalue9876543210'
+        text = f'проверь апи {base}\n{key} запросом привет'
+        message = types.Message(11, types.PeerUser(20), datetime.now(timezone.utc), text,
+                                from_id=types.PeerUser(20))
+        event = SimpleNamespace(id=11, chat_id=20, message=message, raw_text=text, mentioned=False,
+                                is_reply=False, is_group=False, is_private=True,
+                                get_sender=AsyncMock(return_value=sender), get_chat=AsyncMock(return_value=sender))
+        self.tg.send = AsyncMock(return_value=21)
+        self.rt.model.completion.side_effect = [
+            self.tool_step('read_api_catalog', {}),
+            self.tool_step('send_api_sample', {'model': 'unknown/never-send'}),
+            {'tool_calls': [
+                self.tool_step('send_api_sample', {'model': 'demo/second'})['tool_calls'][0],
+                {'id': 'duplicate', 'type': 'function', 'function': {
+                    'name': 'send_api_sample', 'arguments': '{"model":"demo/first"}',
+                }},
+            ]},
+        ]
+        catalog = ProbeResult('Каталог моделей доступен · найдено 2', 200, catalog=True,
+                              model_ids=('demo/first', 'demo/second'), model_count=2)
+        with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(return_value=catalog)) as check, \
+                patch('app.telegram_api_checks.probe_sample',
+                      new=AsyncMock(return_value=ProbeResult('Модель ответила.', 200, sample='Привет!'))) as sample:
+            await self.tg.on_message(event)
+        check.assert_awaited_once_with(base, key)
+        sample.assert_awaited_once_with(base, 'demo/second', 'привет', key)
+        self.assertIn('demo/second', self.tg.send.call_args.args[1])
+        self.assertIn('Привет!', self.tg.send.call_args.args[1])
+        self.assertNotIn(key, repr(self.rt.model.completion.await_args_list))
+        self.assertNotIn(key, repr(self.db.context_history(20)))
+        self.assertIn('demo/second', self.db.rows('SELECT catalogs FROM api_dialog_checks')[0]['catalogs'])
 
     async def test_confirmation_recovers_sample_previously_routed_as_normal_chat(self):
         sender = types.User(20, first_name='Участник')
