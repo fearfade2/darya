@@ -324,7 +324,9 @@ class TelegramApiChecks:
                            and (API.search(command) or replying or source_access))
         follow_up = replying and (SEARCH.match(command) and (API.search(command) or ASK_KEY.search(command))
                                   or FIND_ABOVE.search(command))
-        if (not (check or search is not None or follow_up or short_details or key_request)
+        direct_url = source_access and any(api_endpoint_urls(source, explicit=True))
+        agent_candidate = source_access and (API.search(command) or ASK_KEY.search(command) or direct_url or replying)
+        if (not (agent_candidate or check or search is not None or follow_up or short_details or key_request)
                 or not isinstance(sender, types.User) or sender.bot
                 or source.fwd_from or source.via_bot_id or source.edit_date or not source.date
                 or abs(time.time() - source.date.timestamp()) > 300
@@ -332,7 +334,7 @@ class TelegramApiChecks:
                 or tg.store.dialog_blocked(event.chat_id) or tg.store.dialog_blocked(sender.id)):
             return False
         has_target = bool(API.search(command) or THESE.match(command) or message_urls(source))
-        if not (has_target or replying or key_request):
+        if not (agent_candidate or has_target or replying or key_request):
             return False
         direct = ((address and not text.lstrip().startswith('@') and settings['group_names_enabled'])
                   or (event.mentioned and settings['group_mentions_enabled']))
@@ -340,11 +342,11 @@ class TelegramApiChecks:
         if (event.is_group and not direct and not
                 (reply and reply.sender_id == tg.account_id and settings['group_replies_enabled'])):
             return False
-        if not (has_target or key_request) and not (reply and (API.search(reply.message or '') or message_urls(reply))):
+        quoted_api = reply and (API.search(reply.message or '') or any(api_endpoint_urls(reply)))
+        agent_mode = agent_candidate and (API.search(command) or ASK_KEY.search(command) or direct_url or quoted_api)
+        if not (agent_mode or has_target or key_request) and not quoted_api:
             return False
-        if not (check or short_details or key_request) and search is None and not (
-            reply and (API.search(reply.message or '') or any(api_endpoint_urls(reply)))
-        ):
+        if not (agent_mode or check or short_details or key_request or quoted_api) and search is None:
             return False
         if event.is_private and sender.id == event.chat_id:
             name = ' '.join(filter(None, (sender.first_name, sender.last_name))) or 'Собеседник'
@@ -361,6 +363,24 @@ class TelegramApiChecks:
         scope = tg.store.dialog_scope(event.chat_id, 0)
         reset = tg.store.rows('SELECT started FROM dialog_contexts WHERE contact_id=? AND sender_id=0', (event.chat_id,))
         async with self.slots:
+            if agent_mode:
+                from .topic_api_agent import TopicAgentReply, TopicApiAgent
+                try:
+                    async with asyncio.timeout(100):
+                        chat = await event.get_chat()
+                        if chat is None or utils.get_peer_id(chat) != event.chat_id or not getattr(chat, 'forum', False):
+                            return True
+                        since = reset[0]['started'] if reset else 0
+                        result = await TopicApiAgent(self, event, chat, source, reply, since, command).run()
+                except (TimeoutError, errors.RPCError, OSError):
+                    result = TopicAgentReply('Не успела завершить запрос по API. Попробуй ещё раз чуть позже.')
+                settings = tg.store.settings()
+                if tg.store.scope_active(scope) and settings['enabled'] and settings['group_enabled']:
+                    await tg.send(event.chat_id, result.text[:2500] if result.attachment else result.text[:3800],
+                                  immediate=True, reply_to=event.id, **(
+                                      {'checked_topic_keys': result.attachment} if result.attachment else {}
+                                  ))
+                return True
             published_api = None
             topic_post_keys = None
             checked_topic_keys = None

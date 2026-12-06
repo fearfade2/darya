@@ -145,9 +145,9 @@ def api_models(text):
     return tuple(model for model in models if not PRIVATE_PATH.search(model))
 
 
-def api_entries(post, prefix='', *, video=False, image=False):
+def api_entries(post, prefix='', *, video=False, image=False, explicit=False):
     text = post.message or ''
-    urls = list(dict.fromkeys(url for url in api_endpoint_urls(post, video) if len(url) <= 180
+    urls = list(dict.fromkeys(url for url in api_endpoint_urls(post, video, explicit=explicit) if len(url) <= 180
                              and not DOC_PATH.search(urlsplit(url).path)
                              and not urlsplit(url).netloc.startswith(('docs.', 'wiki.'))))[:8]
     routes = [(method.upper(), target.split('?', 1)[0].split('#', 1)[0].rstrip('.,;)'))

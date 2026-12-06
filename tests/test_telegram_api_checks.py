@@ -1,4 +1,5 @@
 import ipaddress
+import json
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -78,6 +79,11 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
     message = fixtures.GroupConversationTests.message
     event = fixtures.GroupConversationTests.event
 
+    @staticmethod
+    def tool_step(name, args):
+        return {'tool_calls': [{'id': name, 'type': 'function',
+                                'function': {'name': name, 'arguments': json.dumps(args)}}]}
+
     def test_base_urls_do_not_become_guessed_generation_endpoints(self):
         unknown = self.message(70, 'API https://api.example.net/v1\nmodel: grok-imagine-video')
         summary = next(api_entries(unknown)).format()
@@ -96,10 +102,10 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         local = parse_api_search(phrase, topic_default=True)
         self.assertTrue(local.video and local.image)
 
-    async def test_plain_media_api_request_in_enabled_topic_does_not_use_model_or_background_jobs(self):
+    async def test_media_api_request_uses_agent_with_scoped_search_and_preserves_its_draft(self):
         self.chat.forum = True
         self.db.update_settings({SOURCE_FIELD: {f'{fixtures.CHAT}/42': fixtures.OWNER}})
-        exact = 'даша найди апи для генерации видео и фото'
+        exact = 'даша найди для видео и фото и напиши сам апи'
         posts = [
             self.message(38, 'API для видео: https://api.video-only.example.net/v1'),
             self.message(37, 'API для фото: https://api.photo-only.example.net/v1'),
@@ -119,11 +125,14 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.rt.submit_job = AsyncMock(side_effect=AssertionError('Should not submit a background task'))
         plain = self.event(60, exact)
         plain.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
-        retry = self.event(62, exact, reply=61)
+        retry = self.event(62, exact.removeprefix('даша '), reply=61)
         retry.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=61, reply_to_top_id=42, forum_topic=True)
         outage = self.message(61, 'Сервис модели временно не отвечает.', sender=fixtures.SELF, out=True)
         outage.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
         retry.get_reply_message.return_value = outage
+        find = self.tool_step('find_topic_apis', {'media': 'both'})
+        draft = {'content': 'Подобрала вариант для видео и изображений: https://api.media.example.net/v1'}
+        self.rt.model.completion.side_effect = [find, draft, find, draft]
 
         await self.tg.on_message(plain)
         await self.tg.on_message(retry)
@@ -136,8 +145,42 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
             for excluded in ('video-only', 'photo-only', 'other-topic'):
                 self.assertNotIn(excluded, text)
         self.rt.group_admin.dispatch.assert_not_awaited()
-        self.rt.model.completion.assert_not_awaited()
+        self.assertEqual(self.rt.model.completion.await_count, 4)
+        tool_outputs = [message['content'] for message in self.rt.model.completion.call_args.args[0]
+                        if message['role'] == 'tool']
+        self.assertIn('api.media.example.net', tool_outputs[0])
+        for excluded in ('video-only', 'photo-only', 'other-topic'):
+            self.assertNotIn(excluded, tool_outputs[0])
         self.rt.submit_job.assert_not_awaited()
+
+    async def test_topic_agent_outage_does_not_send_scripted_catalog(self):
+        self.chat.forum = True
+        self.db.update_settings({SOURCE_FIELD: {f'{fixtures.CHAT}/42': fixtures.OWNER}})
+        self.tg.send = AsyncMock(return_value=70)
+        self.rt.model.completion.side_effect = ValueError('Provider unavailable')
+        self.tg.client.iter_messages = Mock(side_effect=AssertionError('Agent must decide when to search'))
+        event = self.event(60, 'Даша, найди API для видео')
+        event.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        await self.tg.on_message(event)
+        self.assertIn('не смогла завершить', self.tg.send.call_args.args[1])
+        self.tg.client.iter_messages.assert_not_called()
+
+    async def test_checking_a_direct_url_in_topic_uses_the_agent_and_that_url(self):
+        self.chat.forum = True
+        self.db.update_settings({SOURCE_FIELD: {f'{fixtures.CHAT}/42': fixtures.OWNER}})
+        url = 'https://public.example.net/ping'
+        event = self.event(60, f'Даша, проверь {url}')
+        event.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        self.tg.send = AsyncMock(return_value=70)
+        self.rt.model.completion.side_effect = [
+            self.tool_step('verify_topic_apis', {}), {'content': 'Сервис ответил на запрос.'},
+        ]
+        with patch('app.telegram_api_checks.probe_endpoint', new=AsyncMock(
+            return_value=ProbeResult('Адрес отвечает', 200)
+        )) as probe:
+            await self.tg.on_message(event)
+        probe.assert_awaited_once_with(url)
+        self.assertEqual(self.tg.send.call_args.args[1], 'Сервис ответил на запрос.')
 
     async def test_owner_can_publish_and_unpublish_key_for_one_topic(self):
         user = types.User(fixtures.OWNER, first_name='Владелец')
@@ -172,18 +215,25 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.tg.send = AsyncMock(return_value=62)
         base = 'https://api.example.net/v1'
         demo = 'demo-test-key123'
-        event = self.event(60, 'дай ключ и эндпоинт', reply=40)
+        event = self.event(60, 'найди для видео и фото и напиши сам апи', reply=40)
         event.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=40, reply_to_top_id=42, forum_topic=True)
-        body = f'API-ключ:\n{demo}\n\nЭндпоинт: {base}\nМодель: agnes-video-2.5'
+        body = f'API-ключ:\n{demo}\n\nЭндпоинт: {base}\nМодели: agnes-video-2.5, agnes-image-2.5-flash'
         post = self.message(40, body, sender=fixtures.SELF, out=True)
         post.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
         event.get_reply_message.return_value = post
+        self.tg.client.get_messages.side_effect = lambda chat, **kw: [post] if 'ids' in kw else []
+        self.rt.model.completion.side_effect = [
+            self.tool_step('find_topic_apis', {'media': 'both', 'from_reply': True}),
+            self.tool_step('select_topic_api_keys', {'ids': [1]}),
+            {'content': f'Вот адрес: {base}. Ключ ниже.'},
+        ]
 
         await self.tg.on_message(event)
 
         self.assertNotIn(demo, self.tg.send.call_args.args[1])
-        self.assertEqual(self.tg.send.call_args.kwargs['topic_post_keys'], (42, (base,), (40,), 0))
-        self.tg.client.get_messages.return_value = [post]
+        attachment = self.tg.send.call_args.kwargs['checked_topic_keys']
+        self.assertEqual(await attachment.resolve(self.tg, self.chat, fixtures.CHAT, 60), [(base, demo)])
+        self.assertNotIn(demo, str(self.rt.model.completion.await_args_list))
         result = await keys_from_topic_posts(self.tg, self.chat, fixtures.CHAT, 42, 60, (40,), (base,), 0)
         self.assertEqual(result, [(base, demo)])
         self.assertEqual(await keys_from_topic_posts(self.tg, self.chat, fixtures.CHAT, 43, 60, (40,), (base,), 0), [])
@@ -347,6 +397,11 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         event.get_reply_message.return_value = lookup
         self.tg.client.get_messages.side_effect = lambda chat, **kw: [accepted_post, rejected_post] if 'ids' in kw else []
         self.tg.send = AsyncMock(return_value=61)
+        self.rt.model.completion.side_effect = [
+            self.tool_step('verify_topic_apis', {}),
+            self.tool_step('select_topic_api_keys', {}),
+            {'content': 'Один каталог ответил. Ключ к нему прикреплю ниже.'},
+        ]
 
         with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(side_effect=[
                 ProbeResult('Каталог моделей доступен', 200, catalog=True), ProbeResult('Ключ не принят', 401)])) as probe:
