@@ -17,11 +17,12 @@ from telethon import errors, types, utils
 
 from .behavior import alias_names
 from .group_api_search import (
-    API, IMAGE, PRIVATE_PATH, SEARCH, VIDEO, ApiSearch, add_api_entries, api_endpoint_urls, api_entries, api_history, api_topic,
+    API, IMAGE, PRIVATE_PATH, SEARCH, URL, VIDEO, ApiSearch, add_api_entries, api_endpoint_urls, api_entries, api_history, api_topic,
     api_message_prefix, api_source_ids, format_api_entries, in_api_topic, message_urls, parse_api_search,
     search_topic_apis,
 )
 from .group_conversation import topic_root_reply
+from .privacy import inline_api_keys
 from .topic_api_keys import (
     CheckedTopicKeys, api_base, keys_from_topic_posts, matches_topic_api, published_post_pairs, topic_keys,
     topic_posts_enabled,
@@ -92,6 +93,24 @@ def check_targets(urls):
         ):
             found[host] = CheckTarget(host, base or url, base)
     return list(found.values())
+
+
+def inline_check_base(command):
+    urls = {url.rstrip('.,;!…)]') for url in URL.findall(command)}
+    if len(urls) != 1:
+        return ''
+    url = urls.pop()
+    try:
+        parts = urlsplit(url)
+        if parts.query or parts.fragment or parts.username is not None:
+            return ''
+    except ValueError:
+        return ''
+    base = api_base(url)
+    if not base:
+        return ''
+    base = base.removesuffix('/models')
+    return base if CATALOG_BASE.fullmatch(urlsplit(base).path) else ''
 
 
 async def public_addresses(host):
@@ -311,6 +330,7 @@ class TelegramApiChecks:
         prefix = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
         address = re.match(r'^\s*(?:' + prefix + r')[,\s:]+', text, re.I) if prefix else None
         command = text[address.end():] if address else text.lstrip()
+        request_keys = inline_api_keys(command) if CHECK.match(command) else ()
         source_access = event.is_group and topic_posts_enabled(tg.store, event.chat_id, api_topic(None, source) or 1)
         explicit_search = parse_api_search(command) if event.is_group else None
         search = explicit_search or (parse_api_search(command, topic_default=True) if source_access else None)
@@ -363,6 +383,21 @@ class TelegramApiChecks:
         scope = tg.store.dialog_scope(event.chat_id, 0)
         reset = tg.store.rows('SELECT started FROM dialog_contexts WHERE contact_id=? AND sender_id=0', (event.chat_id,))
         async with self.slots:
+            if request_keys:
+                base = inline_check_base(command)
+                if len(request_keys) != 1 or not base:
+                    answer = 'Для проверки с ключом пришли один ключ и один публичный HTTPS-адрес API с /v1 в том же сообщении.'
+                elif any(isinstance(entity, types.MessageEntityBlockquote) for entity in source.entities or ()):
+                    answer = 'Для проверки напиши адрес и ключ в своём сообщении без цитаты.'
+                else:
+                    report = await self.check_answer([base], limit=1, keys={base: request_keys[0]})
+                    answer = report.text
+                settings = tg.store.settings()
+                if (tg.store.scope_active(scope) and settings['enabled']
+                        and not tg.store.dialog_blocked(event.chat_id)
+                        and (not event.is_group or settings['group_enabled'])):
+                    await tg.send(event.chat_id, answer[:3800], immediate=True, reply_to=event.id)
+                return True
             if agent_mode:
                 from .topic_api_agent import TopicAgentReply, TopicApiAgent
                 try:

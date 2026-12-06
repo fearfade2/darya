@@ -46,13 +46,29 @@ _LABELED_CREDENTIAL = re.compile(
     r'([A-Za-z0-9_+/=.-]{8,})(?=[\"\'`\s,;)}\]]|$)', re.I)
 _QUERY_CREDENTIAL = re.compile(
     r'([?&](?:api[_-]?key|key|token|access[_-]?token|signature|secret)=)[^&\s<>"\']+', re.I)
+_INLINE_API_KEY = re.compile(
+    r'(?<![\w/.-])(?:(?:api[ _-]?(?:key|ключ)|ключ(?:[ \t]+api)?|x-api-key)[ \t]*[:=—][ \t]*\n?[ \t]*'
+    r'|(?:authorization[ \t]*:[ \t]*)?bearer[ \t]+)[`"\']?'
+    r'([A-Za-z0-9_+/=.-]{8,300})(?![A-Za-z0-9_+/=.-])', re.I)
+_INLINE_SK = re.compile(r'(?<![\w/.-])sk-[a-z0-9_-]{12,300}(?![\w/.-])', re.I)
+_CHECK_REQUEST = re.compile(r'^\s*(?:\S+[,\s:]+)?проверь(?:те)?\b', re.I)
+
+
+def inline_api_keys(text):
+    standalone = _URL.sub('', text)
+    return tuple(dict.fromkeys(_INLINE_API_KEY.findall(standalone) + _INLINE_SK.findall(standalone)))
 
 
 def redact_credentials(text):
     """Keep useful addresses and message text while removing credentials."""
     masked = _QUERY_CREDENTIAL.sub(r'\1[скрыт]', text)
+    masked = _INLINE_API_KEY.sub(lambda match: match[0][:-len(match[1])] + '[скрыт]', masked)
     masked = _LABELED_CREDENTIAL.sub(r'\1[скрыт]', masked)
     return _KNOWN_CREDENTIAL.sub('[скрыт]', masked)
+
+
+def redact_api_check_request(text):
+    return redact_credentials(text) if _CHECK_REQUEST.match(text) else text
 
 
 def _normal(text):

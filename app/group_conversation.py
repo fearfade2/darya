@@ -10,7 +10,7 @@ from weakref import WeakValueDictionary
 from telethon import types, utils
 
 from .behavior import addressed, alias_names
-from .privacy import redact_credentials, redact_locations
+from .privacy import redact_api_check_request, redact_credentials, redact_locations
 from .telegram_media import audio_attachment
 
 
@@ -182,7 +182,7 @@ class GroupConversation:
             return
         if getattr(self.telegram,'media_assets',None):
             self.telegram.media_assets.capture(message,chat_id)
-        self.store.group_message(chat_id,message.id,text,sender_id=sender_id,sender_name=name,
+        self.store.group_message(chat_id,message.id,redact_api_check_request(text),sender_id=sender_id,sender_name=name,
             username=getattr(sender,'username','') or '', reply_to=reply_message_id(message),
             topic_id=topic_id(message),outgoing=bool(getattr(message,'out',False) or sender_id is not None and sender_id==self.telegram.account_id),
             forwarded=bool(getattr(message,'fwd_from',None) or getattr(message,'via_bot_id',None)),created=created)

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 from telethon import types
 
-from app.telegram_api_checks import ProbeResult, probe_catalog, probe_endpoint, public_addresses
+from app.telegram_api_checks import ProbeResult, describe_status, probe_catalog, probe_endpoint, public_addresses
 from app.group_api_search import api_entries, parse_api_search
 from app.privacy import redact_credentials
 from app.topic_api_keys import SOURCE_FIELD, configure_topic_key, keys_from_topic_posts, published_post_pairs, topic_keys
@@ -350,6 +350,55 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(probe.await_count, 2)
         probe.assert_awaited_with('https://api.example.net/v1', '')
         self.assertEqual(self.tg.send.await_count, 2)
+
+    async def test_uses_key_from_same_private_request_and_explains_unauthorized(self):
+        sender = types.User(20, first_name='Участник')
+        base = 'https://api.example.net/v1'
+        key = 'sk-' + 'samplevalue0123456789'
+        request = f'Проверь API {base}\n{key}'
+        message = types.Message(11, types.PeerUser(20), datetime.now(timezone.utc), request,
+                                from_id=types.PeerUser(20))
+        event = SimpleNamespace(id=11, chat_id=20, message=message, raw_text=request, mentioned=False,
+                                is_reply=False, is_group=False, is_private=True,
+                                get_sender=AsyncMock(return_value=sender), get_chat=AsyncMock(return_value=sender))
+        self.tg.send = AsyncMock(return_value=12)
+        async def reject(url, token=''):
+            return ProbeResult(describe_status(401, catalog=True, authenticated=bool(token)), 401)
+        with patch('app.telegram_api_checks.probe_catalog', side_effect=reject) as probe:
+            await self.tg.on_message(event)
+        probe.assert_awaited_once_with(base, key)
+        answer = self.tg.send.call_args.args[1]
+        self.assertIn('Ключ не принят (HTTP 401)', answer)
+        self.assertNotIn(key, answer)
+        self.assertNotIn(key, str(self.rt.model.completion.await_args_list))
+
+    async def test_supplied_key_in_api_topic_is_never_stored_or_attached(self):
+        self.chat.forum = True
+        self.db.update_settings({SOURCE_FIELD: {f'{fixtures.CHAT}/42': fixtures.OWNER}})
+        base = 'https://api.example.net/v1'
+        key = 'test-explicit-key-2026'
+        event = self.event(60, f'Даша, проверь API {base}/models\nAuthorization: Bearer {key}')
+        event.message.reply_to = types.MessageReplyHeader(reply_to_msg_id=42, forum_topic=True)
+        self.tg.send = AsyncMock(return_value=61)
+        with patch('app.telegram_api_checks.probe_catalog',
+                   new=AsyncMock(return_value=ProbeResult('Каталог моделей доступен', 200, catalog=True))) as probe:
+            await self.tg.on_message(event)
+        probe.assert_awaited_once_with(base, key)
+        self.assertIn('Каталог моделей доступен', self.tg.send.call_args.args[1])
+        self.assertNotIn('checked_topic_keys', self.tg.send.call_args.kwargs)
+        self.assertNotIn(key, str(self.rt.model.completion.await_args_list))
+        rows = self.db.group_chain(fixtures.CHAT, 60, 1)
+        self.assertIn('[скрыт]', rows[0]['text'])
+        self.assertNotIn(key, rows[0]['text'])
+
+    async def test_ambiguous_request_does_not_send_key_to_either_server(self):
+        request = ('Даша, проверь API https://api.example.net/v1 https://extra.example.net/v1\n'
+                   'API-ключ: demo-bearer-0123456789')
+        self.tg.send = AsyncMock(return_value=61)
+        with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock()) as probe:
+            await self.tg.on_message(self.event(60, request))
+        probe.assert_not_awaited()
+        self.assertIn('один ключ и один', self.tg.send.call_args.args[1])
 
     async def test_agent_calls_tool_and_writes_response_from_fresh_results(self):
         tool = {'id': 'use-tool', 'type': 'function',
