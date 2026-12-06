@@ -19,8 +19,15 @@ CLEANUP = re.compile(
     r'^(?:очисти(?:ть)?|почисти(?:ть)?|удали(?:ть)?|удалять|убери|убрать)\b.*'
     r'\b(?:не по теме|оффтоп\w*|флуд\w*|кроме\s+(?:публикаци\w*\s+)?(?:ключ\w*|api\b|апи\b|эндпоинт\w*))',
     re.I | re.S)
-CONFIRM = re.compile(r'^подтверждаю(?:\s+очистку)?[.!]?$', re.I)
-CANCEL = re.compile(r'^отмена[.!]?$', re.I)
+CONFIRM = re.compile(r'^(?:да\s+)?подтверждаю(?:\s+(?:очистку|удаление))?$')
+CANCEL = re.compile(r'^(?:(?:нет|да но)\s+)?(?:отмена|отмени(?: очистку)?|не удаляй)$')
+REMOVE_VERB = r'(?:удали|удаляй|убери|очищай|выполняй)'
+SHOWN = r'(?:(?:все\s+)?(?:эти(?: сообщения)?|из списка|из предпросмотра)|все)'
+API_EXCEPTION = r'(?:кроме\s+(?:публикаций\s+)?(?:ключей|api|апи|эндпоинтов|моделей)(?:[\s/]+(?:и\s+)?(?:ключей|api|апи|эндпоинтов|моделей))*)'
+DELETE_CONFIRM = re.compile(
+    rf'^(?:(?:да )?{REMOVE_VERB}(?: {SHOWN})?(?: {API_EXCEPTION})?'
+    rf'|(?:да )?{SHOWN}(?: {API_EXCEPTION})? {REMOVE_VERB})$')
+DELETE_MENTION = re.compile(rf'\b{REMOVE_VERB}\b')
 API_URL = re.compile(r'https?://[^\s]+/(?:v\d+(?=[/?#\s`]|$)|models(?:[/?#]|$))'
                      r'|(?:api\s+(?:url|endpoint)|эндпоинт|base[ _-]?url|базовый\s+url)\s*[:=—]\s*https?://', re.I)
 MODEL_PUBLICATION = re.compile(r'^\s*(?:доступные\s+)?(?:модели|model(?:s)?)\s*(?:\(/models\))?\s*[:—]\s*\S+', re.I | re.M)
@@ -38,6 +45,17 @@ def strip_address(text, names):
     return rest.lstrip() if separator and name.casefold() in names else text
 
 
+def preview_response(text):
+    normalized = ' '.join(re.sub(r'[,!.]+', ' ', text.casefold().replace('ё', 'е')).split())
+    if CANCEL.fullmatch(normalized):
+        return 'cancel'
+    if normalized == 'да' or CONFIRM.fullmatch(normalized) or DELETE_CONFIRM.fullmatch(normalized):
+        return 'confirm'
+    if normalized.startswith(('да ', 'подтверждаю ')) and DELETE_MENTION.search(normalized):
+        return 'clarify'
+    return None
+
+
 def has_api_data(text):
     return bool(API_URL.search(text) or MODEL_PUBLICATION.search(text) or redact_credentials(text) != text)
 
@@ -45,8 +63,9 @@ def has_api_data(text):
 def protected(message, names):
     raw = (message.message or '').strip()
     text = strip_address(raw, names)
+    response = preview_response(text)
     if (message.pinned or has_api_data(raw) or CLEANUP.search(text) or MODERATION_REPLY.match(raw)
-            or CONFIRM.fullmatch(text) or CANCEL.fullmatch(text)):
+            or response == 'cancel' or (response == 'confirm' and text.casefold().rstrip('.!') != 'да')):
         return True
     for entity in message.entities or ():
         if isinstance(entity, types.MessageEntityTextUrl) and API_URL.search(entity.url):
@@ -156,7 +175,7 @@ class TopicApiModeration:
         text = (f'**Предпросмотр очистки**\nПредлагаю удалить {len(chosen)} сообщений. '
                 f'Разобрала {len(candidates)} из {len(messages)} сообщений. '
                 f'Служебные записи и публикации с данными API исключены.\n\nПримеры:\n{example}{more}\n\n'
-                'Если список подходит, ответь на это сообщение **«Подтверждаю»** в течение 15 минут.')
+                'Если список подходит, ответь на это сообщение **«Да, удаляй»** в течение 15 минут.')
         preview_id = await self.telegram.send(event.chat_id, text, immediate=True, reply_to=event.id)
         self.store.execute('DELETE FROM api_topic_cleanup_plans WHERE expires<? OR '
                            '(chat_id=? AND topic_id=? AND actor_id=?)',
@@ -198,33 +217,42 @@ class TopicApiModeration:
             return False
         text = strip_address((event.raw_text or '').strip(), self.names())
         cleanup = bool(CLEANUP.search(text))
-        confirmation = CONFIRM.fullmatch(text)
-        cancelled = CANCEL.fullmatch(text)
-        if not (cleanup or confirmation or cancelled):
+        response = preview_response(text)
+        if not (cleanup or response):
             return False
         if not event.message.date or abs(time.time()-event.message.date.timestamp()) > 300:
             return True
         scope = self.store.dialog_scope(event.chat_id, 0)
-        if not cleanup:
-            reply_to = reply_message_id(event.message)
-            if not reply_to or topic_root_reply(event.message):
-                return False
+        reply_to = reply_message_id(event.message)
+        plan = None
+        if response and reply_to and not topic_root_reply(event.message):
             rows = self.store.rows('SELECT * FROM api_topic_cleanup_plans WHERE chat_id=? AND topic_id=? '
-                                   'AND actor_id=? AND generation=? AND preview_id=? AND expires>?',
-                                   (event.chat_id, topic, sender.id, scope[2], reply_to, time.time()))
-            if not rows:
-                return False
-            plan = rows[0]
-            if not cancelled and json.loads(plan['fingerprints']).get('version') != PLAN_VERSION:
+                                   'AND actor_id=? AND generation=? AND preview_id=?',
+                                   (event.chat_id, topic, sender.id, scope[2], reply_to))
+            plan = rows[0] if rows else None
+        if plan:
+            if plan['expires'] <= time.time():
+                await self.telegram.send(event.chat_id, 'Срок предпросмотра истёк. Повтори команду очистки.',
+                                         immediate=True, reply_to=event.id)
+                return True
+            if response != 'cancel' and json.loads(plan['fingerprints']).get('version') != PLAN_VERSION:
                 await self.telegram.send(event.chat_id, 'Этот предпросмотр сделан по старому отбору. '
                                          'Повтори команду очистки, чтобы получить новый список.',
                                          immediate=True, reply_to=event.id)
                 return True
-            if cancelled:
+            if response == 'cancel':
                 self.store.execute('DELETE FROM api_topic_cleanup_plans WHERE chat_id=? AND topic_id=? '
                                    'AND actor_id=? AND preview_id=?', (event.chat_id, topic, sender.id, reply_to))
                 await self.telegram.send(event.chat_id, 'Очистку отменила.', immediate=True, reply_to=event.id)
                 return True
+            if response == 'clarify':
+                await self.telegram.send(event.chat_id, 'Могу удалить только сообщения из этого предпросмотра. '
+                                         'Для другого отбора дай новую команду очистки.',
+                                         immediate=True, reply_to=event.id)
+                return True
+            cleanup = False
+        elif not cleanup:
+            return False
         try:
             async with asyncio.timeout(90):
                 chat = await event.get_chat()

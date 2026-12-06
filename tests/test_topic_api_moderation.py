@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 from telethon import types
 
 from app.topic_api_keys import SOURCE_FIELD
+from app.topic_api_moderation import PLAN_VERSION, preview_response
 from tests import test_group_admin as fixtures
 
 
@@ -34,7 +35,7 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
         self.in_topic(event.message)
         return event
 
-    async def test_agent_previews_only_off_topic_then_deletes_after_exact_confirmation(self):
+    async def test_agent_previews_then_accepts_confirmation_from_screenshot(self):
         self.enable()
         ordinary = self.in_topic(self.message(29, 10, 'Не прост спросить решил'))
         edited = self.in_topic(self.message(28, 10, 'Шутка про кота'))
@@ -64,12 +65,46 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
         updated = self.in_topic(self.message(28, 10, 'Новый API https://api.changed.example.net/v1'))
         self.client.get_messages.side_effect = lambda chat, **kw: [ordinary, updated] if 'ids' in kw else []
         self.client.delete_messages.return_value = [types.messages.AffectedMessages(1, 1)]
-        confirmation = self.event('Подтверждаю', id=61)
+        confirmation = self.event('да все кроме публикаций ключей удали', id=61)
         self.in_topic(confirmation.message, reply=70)
         self.assertTrue(await self.admin.api_moderation.handle(confirmation, await confirmation.get_sender()))
         self.client.delete_messages.assert_awaited_once_with(self.chat, [29], revoke=True)
         self.assertIn('Удалила сообщений: 1', self.tg.send.call_args.args[1])
         self.assertFalse(await self.admin.api_moderation.handle(confirmation, await confirmation.get_sender()))
+
+    def test_preview_confirmation_recognizes_explicit_intent_without_accepting_scope_changes(self):
+        for wording in ('Да.', 'Да, удаляй', 'Удали эти сообщения', 'Подтверждаю очистку',
+                        'Да, всё кроме публикаций ключей удали', 'Да, удали все кроме ключей и моделей'):
+            self.assertEqual(preview_response(wording), 'confirm', wording)
+        self.assertEqual(preview_response('да, но не удаляй'), 'cancel')
+        self.assertEqual(preview_response('да, удали еще сообщения в другой теме'), 'clarify')
+        self.assertIsNone(preview_response('удали?'))
+
+    async def test_affirmative_reply_needs_the_current_preview_and_preserves_a_changed_scope(self):
+        self.enable()
+        self.store.execute('INSERT INTO api_topic_cleanup_plans VALUES (?,?,?,?,?,?,?,?)',
+                           (fixtures.CHAT, 42, fixtures.OWNER, 0, 60, 70,
+                            json.dumps({'version': PLAN_VERSION, 'items': {'29': 'digest'}}), time.time()+300))
+        stray = self.event('да удали всё', id=61)
+        self.in_topic(stray.message, reply=68)
+        self.assertFalse(await self.admin.api_moderation.handle(stray, await stray.get_sender()))
+        changed = self.event('да удали еще всё в другой теме', id=62)
+        self.in_topic(changed.message, reply=70)
+        self.assertTrue(await self.admin.api_moderation.handle(changed, await changed.get_sender()))
+        self.assertIn('этого предпросмотра', self.tg.send.call_args.args[1])
+        self.client.delete_messages.assert_not_awaited()
+        self.assertEqual(len(self.store.rows('SELECT preview_id FROM api_topic_cleanup_plans')), 1)
+
+    async def test_expired_preview_reports_expiry_without_deleting(self):
+        self.enable()
+        self.store.execute('INSERT INTO api_topic_cleanup_plans VALUES (?,?,?,?,?,?,?,?)',
+                           (fixtures.CHAT, 42, fixtures.OWNER, 0, 60, 70,
+                            json.dumps({'version': PLAN_VERSION, 'items': {'29': 'digest'}}), time.time()-2))
+        confirmation = self.event('Да, удаляй', id=61)
+        self.in_topic(confirmation.message, reply=70)
+        self.assertTrue(await self.admin.api_moderation.handle(confirmation, await confirmation.get_sender()))
+        self.assertIn('Срок предпросмотра истёк', self.tg.send.call_args.args[1])
+        self.client.delete_messages.assert_not_awaited()
 
     async def test_clarification_from_screenshot_previews_and_rejects_another_participant(self):
         self.enable()
