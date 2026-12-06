@@ -22,7 +22,7 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
         self.chat.forum = True
         self.store.update_settings({'enabled': True, 'group_enabled': True,
                                     SOURCE_FIELD: {f'{fixtures.CHAT}/42': fixtures.OWNER}})
-        self.tg.send = AsyncMock(side_effect=[70, 71, 72])
+        self.tg.send = AsyncMock(side_effect=[70, 71, 72, 73])
 
     def in_topic(self, message, topic=42, reply=None):
         message.reply_to = types.MessageReplyHeader(
@@ -65,12 +65,19 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
         updated = self.in_topic(self.message(28, 10, 'Новый API https://api.changed.example.net/v1'))
         self.client.get_messages.side_effect = lambda chat, **kw: [ordinary, updated] if 'ids' in kw else []
         self.client.delete_messages.return_value = [types.messages.AffectedMessages(1, 1)]
-        confirmation = self.event('да все кроме публикаций ключей удали', id=61)
+        confirmation = self.event('да все кроме публикаций ключей удали', id=63)
         self.in_topic(confirmation.message, reply=70)
+        wrong_reply = self.event(confirmation.raw_text, id=62)
+        self.in_topic(wrong_reply.message, reply=61)
+        await self.tg.on_message(wrong_reply)
+        self.client.delete_messages.assert_not_awaited()
+        self.tg.api_checks.handle.assert_not_awaited()
+        self.assertIn('[предпросмотр](https://t.me/c/123/42/70)', self.tg.send.call_args.args[1])
         self.assertTrue(await self.admin.api_moderation.handle(confirmation, await confirmation.get_sender()))
         self.client.delete_messages.assert_awaited_once_with(self.chat, [29], revoke=True)
         self.assertIn('Удалила сообщений: 1', self.tg.send.call_args.args[1])
-        self.assertFalse(await self.admin.api_moderation.handle(confirmation, await confirmation.get_sender()))
+        self.assertTrue(await self.admin.api_moderation.handle(confirmation, await confirmation.get_sender()))
+        self.client.delete_messages.assert_awaited_once()
 
     def test_preview_confirmation_recognizes_explicit_intent_without_accepting_scope_changes(self):
         for wording in ('Да.', 'Да, удаляй', 'Удали эти сообщения', 'Подтверждаю очистку',
@@ -87,13 +94,25 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
                             json.dumps({'version': PLAN_VERSION, 'items': {'29': 'digest'}}), time.time()+300))
         stray = self.event('да удали всё', id=61)
         self.in_topic(stray.message, reply=68)
-        self.assertFalse(await self.admin.api_moderation.handle(stray, await stray.get_sender()))
+        self.assertTrue(await self.admin.api_moderation.handle(stray, await stray.get_sender()))
+        self.assertIn('https://t.me/c/123/42/70', self.tg.send.call_args.args[1])
         changed = self.event('да удали еще всё в другой теме', id=62)
         self.in_topic(changed.message, reply=70)
         self.assertTrue(await self.admin.api_moderation.handle(changed, await changed.get_sender()))
         self.assertIn('этого предпросмотра', self.tg.send.call_args.args[1])
         self.client.delete_messages.assert_not_awaited()
         self.assertEqual(len(self.store.rows('SELECT preview_id FROM api_topic_cleanup_plans')), 1)
+
+    async def test_confirmation_without_preview_explains_how_to_start(self):
+        self.enable()
+        ordinary = self.event('да', id=61)
+        self.in_topic(ordinary.message, reply=68)
+        self.assertFalse(await self.admin.api_moderation.handle(ordinary, await ordinary.get_sender()))
+        confirmation = self.event('да все кроме публикаций ключей удали', id=62)
+        self.in_topic(confirmation.message, reply=68)
+        self.assertTrue(await self.admin.api_moderation.handle(confirmation, await confirmation.get_sender()))
+        self.assertIn('Сначала нужен предпросмотр очистки', self.tg.send.call_args.args[1])
+        self.client.delete_messages.assert_not_awaited()
 
     async def test_expired_preview_reports_expiry_without_deleting(self):
         self.enable()
