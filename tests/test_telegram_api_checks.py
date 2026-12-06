@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 from telethon import types
 
-from app.telegram_api_checks import ProbeResult, describe_status, probe_catalog, probe_endpoint, public_addresses
+from app.telegram_api_checks import TelegramApiChecks, ProbeResult, describe_status, probe_catalog, probe_endpoint, public_addresses
 from app.group_api_search import api_entries, parse_api_search
 from app.privacy import redact_credentials
 from app.topic_api_keys import SOURCE_FIELD, configure_topic_key, keys_from_topic_posts, published_post_pairs, topic_keys
@@ -377,7 +377,7 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(key, answer)
         self.assertNotIn(key, str(self.rt.model.completion.await_args_list))
 
-    async def test_private_question_reuses_recent_models_without_reusing_the_key(self):
+    async def test_private_question_reuses_saved_models_after_handler_restart(self):
         sender = types.User(20, first_name='Участник')
         base = 'https://api.example.net/v1'
         key = 'sk-' + 'samplevalue0123456789'
@@ -397,6 +397,7 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
             answer = self.tg.send.call_args.args[1]
             self.assertIn('`demo/first`, `demo/second`', answer)
             calls_before = self.rt.model.completion.await_count
+            self.tg.api_checks = TelegramApiChecks(self.tg)
             follow_up = private(12, 'какие модели там')
             await self.tg.on_message(follow_up)
             await self.tg.on_message(follow_up)
@@ -404,9 +405,37 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tg.send.await_count, 2)
         self.assertEqual(self.rt.model.completion.await_count, calls_before)
         self.assertIn('`demo/first`, `demo/second`', self.tg.send.call_args.args[1])
-        self.assertNotIn(key, repr(self.tg.api_checks.recent_catalogs))
+        history = self.db.context_history(20)
+        self.assertEqual([row['role'] for row in history], ['user', 'assistant', 'user', 'assistant'])
+        self.assertIn(base, history[0]['text'])
+        self.assertIn('demo/first', history[1]['text'])
+        self.assertNotIn(key, repr(history))
+        self.assertNotIn(key, repr(self.db.rows('SELECT catalogs FROM api_dialog_checks')))
+        self.db.archive_contexts()
+        self.assertIsNone(self.tg.api_checks.recent_catalogs((self.db.dialog_scope(20, 0), 20, 0)))
         stranger = self.event(60, 'Даша, какие модели там', sender=21)
         self.assertFalse(await self.tg.api_checks.handle(stranger, await stranger.get_sender()))
+
+    async def test_old_report_recovers_private_address_without_retrying_its_key(self):
+        sender = types.User(20, first_name='Участник')
+        self.db.upsert_contact(20, sender.first_name)
+        base = 'https://api.example.net/v1'
+        text = 'Проверка API · 21:37:32\nКаталог моделей доступен · найдено 2\nАдрес API'
+        report = types.Message(11, types.PeerUser(20), datetime.now(timezone.utc), text, out=True,
+                               from_id=types.PeerUser(fixtures.SELF),
+                               entities=[types.MessageEntityTextUrl(len(text)-9, 9, base)])
+        self.tg.client.get_messages.return_value = [report]
+        message = types.Message(12, types.PeerUser(20), datetime.now(timezone.utc), 'какие модели там',
+                                from_id=types.PeerUser(20))
+        event = SimpleNamespace(id=12, chat_id=20, message=message, raw_text=message.message, mentioned=False,
+                                is_reply=False, is_group=False, is_private=True,
+                                get_sender=AsyncMock(return_value=sender), get_chat=AsyncMock(return_value=sender))
+        self.tg.send = AsyncMock(return_value=13)
+        with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock()) as probe:
+            await self.tg.on_message(event)
+        probe.assert_not_awaited()
+        self.assertIn(base, self.tg.send.call_args.args[1])
+        self.assertIn('названия не сохранились', self.tg.send.call_args.args[1])
 
     async def test_supplied_key_in_api_topic_is_never_stored_or_attached(self):
         self.chat.forum = True
