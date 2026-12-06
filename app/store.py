@@ -246,6 +246,10 @@ class Store:
           topic_id INTEGER NOT NULL, actor_id INTEGER NOT NULL, generation INTEGER NOT NULL,
           request_id INTEGER NOT NULL, report_id INTEGER NOT NULL, catalogs TEXT NOT NULL,
           PRIMARY KEY(chat_id,topic_id,actor_id));
+        CREATE TABLE IF NOT EXISTS api_pending_samples (
+          chat_id INTEGER PRIMARY KEY REFERENCES contacts(id) ON DELETE CASCADE,
+          generation INTEGER NOT NULL, request_id INTEGER NOT NULL,
+          catalog_request_id INTEGER NOT NULL, base TEXT NOT NULL, prompt TEXT NOT NULL, expires REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS private_initiatives (
           contact_id INTEGER NOT NULL, generation INTEGER NOT NULL,
           activity_id INTEGER NOT NULL, next_check REAL NOT NULL,

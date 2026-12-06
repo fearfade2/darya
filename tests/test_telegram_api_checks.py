@@ -461,7 +461,7 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(base, self.tg.send.call_args.args[1])
         self.assertIn('названия не сохранились', self.tg.send.call_args.args[1])
 
-    async def test_private_sample_reuses_latest_catalog_and_requires_a_new_key_after_one_test(self):
+    async def test_private_sample_confirmation_keeps_prompt_until_key_arrives(self):
         sender = types.User(20, first_name='Участник')
         base = 'https://api.example.net/v1'
         key = 'sk-' + 'samplevalue0123456789'
@@ -473,7 +473,7 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
                                    is_reply=False, is_group=False, is_private=True,
                                    get_sender=AsyncMock(return_value=sender), get_chat=AsyncMock(return_value=sender))
 
-        self.tg.send = AsyncMock(side_effect=[21, 22, 23])
+        self.tg.send = AsyncMock(side_effect=[21, 22, 23, 24, 25])
         catalog = ProbeResult('Каталог моделей доступен · найдено 2', 200, catalog=True,
                               model_ids=('demo/first', 'demo/second'), model_count=2)
         with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(return_value=catalog)), \
@@ -484,10 +484,41 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
             await self.tg.on_message(private(12, 'проверь запросом: привет'))
             self.assertIn('Привет!', self.tg.send.call_args.args[1])
             await self.tg.on_message(private(13, 'проверь запросом: привет'))
-        sample.assert_awaited_once_with(base, 'demo/first', 'привет', key)
-        self.assertIn('добавь ключ отдельной строкой', self.tg.send.call_args.args[1])
-        self.assertIn(base, self.tg.send.call_args.args[1])
+            self.tg.api_checks = TelegramApiChecks(self.tg)
+            await self.tg.on_message(private(14, 'да из прошлой проверки'))
+            self.assertEqual(sample.await_count, 1)
+            self.assertIn('Пришли API-ключ отдельным сообщением', self.tg.send.call_args.args[1])
+            self.assertIn(base, self.tg.send.call_args.args[1])
+            self.assertEqual(self.db.rows('SELECT prompt FROM api_pending_samples'), [{'prompt': 'привет'}])
+            await self.tg.on_message(private(15, 'API-ключ: demo-fresh-credential'))
+        self.assertEqual([call.args for call in sample.await_args_list],
+                         [(base, 'demo/first', 'привет', key), (base, 'demo/first', 'привет', 'demo-fresh-credential')])
+        self.assertIn('Привет!', self.tg.send.call_args.args[1])
+        self.assertEqual(self.db.rows('SELECT prompt FROM api_pending_samples'), [])
         self.assertNotIn(key, repr(self.db.context_history(20)))
+        self.assertNotIn('demo-fresh-credential', repr(self.db.context_history(20)))
+
+    async def test_confirmation_recovers_sample_previously_routed_as_normal_chat(self):
+        sender = types.User(20, first_name='Участник')
+        self.db.upsert_contact(20, sender.first_name)
+        base = 'https://api.example.net/v1'
+        self.db.execute('INSERT INTO api_dialog_checks VALUES (?,?,?,?,?,?,?)',
+                        (20, 0, 20, 0, 10, 11, json.dumps([{'url': base, 'ids': ['demo/first'], 'count': 1}])))
+        self.db.message(20, 'user', 'проверь запросом: привет', 12)
+        self.db.message(20, 'assistant', 'Какой API проверить?', 13)
+        request = 'да из прошлой проверки'
+        message = types.Message(14, types.PeerUser(20), datetime.now(timezone.utc), request,
+                                from_id=types.PeerUser(20))
+        event = SimpleNamespace(id=14, chat_id=20, message=message, raw_text=request, mentioned=False,
+                                is_reply=False, is_group=False, is_private=True,
+                                get_sender=AsyncMock(return_value=sender), get_chat=AsyncMock(return_value=sender))
+        self.tg.send = AsyncMock(return_value=15)
+        with patch('app.telegram_api_checks.probe_sample', new=AsyncMock()) as sample:
+            await self.tg.on_message(event)
+        sample.assert_not_awaited()
+        self.assertIn('Пришли API-ключ отдельным сообщением', self.tg.send.call_args.args[1])
+        self.assertIn(base, self.tg.send.call_args.args[1])
+        self.assertEqual(self.db.rows('SELECT prompt FROM api_pending_samples'), [{'prompt': 'привет'}])
 
     async def test_supplied_key_in_api_topic_is_never_stored_or_attached(self):
         self.chat.forum = True
