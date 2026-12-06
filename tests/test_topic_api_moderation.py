@@ -1,4 +1,5 @@
 import json
+import time
 import unittest
 from unittest.mock import AsyncMock, Mock
 
@@ -40,11 +41,14 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
         api = self.in_topic(self.message(27, 10, 'API-ключ: demo-test-key123\nЭндпоинт: https://api.example.net/v1'))
         nested = self.in_topic(self.message(26, 10, 'Проверь вот этот'), reply=27)
         other_topic = self.in_topic(self.message(25, 10, 'С праздником!'), topic=43)
+        greeting = self.in_topic(self.message(30, 10, 'Привет!'), reply=27)
+        old_command = self.in_topic(self.message(31, fixtures.OWNER, 'даша очисти все сообщения которые не по теме'))
+        off_topic_link = self.in_topic(self.message(32, 10, 'Мем про кота: https://example.net/fun'))
         async def history():
-            for message in (ordinary, edited, api, nested, other_topic):
+            for message in (off_topic_link, old_command, greeting, ordinary, edited, api, nested, other_topic):
                 yield message
         self.client.iter_messages = Mock(return_value=history())
-        self.rt.model.completion.return_value = {'content': '{"off_topic_ids":[29,28]}'}
+        self.rt.model.completion.return_value = {'content': '{"off_topic_ids":[29,28,30,32]}'}
         event = self.cleanup_event(id=60)
         self.tg.api_checks.handle = AsyncMock(side_effect=AssertionError('Cleanup must bypass the API agent'))
         await self.tg.on_message(event)
@@ -52,7 +56,10 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
         self.tg.api_checks.handle.assert_not_awaited()
         self.assertIn('Предпросмотр очистки', self.tg.send.call_args.args[1])
         request = json.loads(self.rt.model.completion.call_args.args[0][-1]['content'])
-        self.assertEqual({row['id'] for row in request}, {28, 29})
+        self.assertEqual({row['id'] for row in request}, {26, 28, 29, 30, 32})
+        self.assertEqual(next(row['reply_to'] for row in request if row['id'] == 30), '[публикация с данными API]')
+        self.assertNotIn('demo-test-key123', json.dumps(request))
+        self.assertIn('https://t.me/c/123/42/30', self.tg.send.call_args.args[1])
 
         updated = self.in_topic(self.message(28, 10, 'Новый API https://api.changed.example.net/v1'))
         self.client.get_messages.side_effect = lambda chat, **kw: [ordinary, updated] if 'ids' in kw else []
@@ -90,3 +97,14 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.rows('SELECT preview_id FROM api_topic_cleanup_plans'), [])
         self.client.delete_messages.assert_not_awaited()
         self.assertIn('Ничего не удалила', self.tg.send.call_args.args[1])
+
+    async def test_old_preview_cannot_delete_after_policy_change(self):
+        self.enable()
+        self.store.execute('INSERT INTO api_topic_cleanup_plans VALUES (?,?,?,?,?,?,?,?)',
+                           (fixtures.CHAT, 42, fixtures.OWNER, 0, 60, 70, '{"29":"old-digest"}', time.time()+300))
+        confirmation = self.event('Подтверждаю', id=61)
+        self.in_topic(confirmation.message, reply=70)
+        handled = await self.admin.api_moderation.handle(confirmation, await confirmation.get_sender())
+        self.assertTrue(handled)
+        self.assertIn('старому отбору', self.tg.send.call_args.args[1])
+        self.client.delete_messages.assert_not_awaited()
