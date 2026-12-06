@@ -40,7 +40,10 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         requests = []
         def respond(request):
             requests.append(request)
-            return httpx.Response(200, json={'data': [{'id': 'demo-model'}]})
+            return httpx.Response(200, json={'data': [
+                {'id': 'demo-model'}, {'id': 'vendor/second:free'}, {'id': 'demo-model'},
+                {'id': 'test-catalog-credential'}, {'id': 'bad`format'}, {'id': 'https://other.example.net'},
+            ]})
         client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
         with patch('app.telegram_api_checks.public_addresses',
                    return_value=[ipaddress.ip_address('93.184.216.34')]), \
@@ -51,6 +54,8 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.url.path, '/v1/models')
         self.assertEqual(request.headers['authorization'], 'Bearer test-catalog-credential')
         self.assertTrue(result.verified)
+        self.assertEqual(result.model_ids, ('demo-model', 'vendor/second:free'))
+        self.assertEqual(result.model_count, 2)
         self.assertNotIn('test-catalog-credential', result.text)
 
     async def test_blocks_mixed_resolution_to_public_and_private_addresses(self):
@@ -371,6 +376,37 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Ключ не принят (HTTP 401)', answer)
         self.assertNotIn(key, answer)
         self.assertNotIn(key, str(self.rt.model.completion.await_args_list))
+
+    async def test_private_question_reuses_recent_models_without_reusing_the_key(self):
+        sender = types.User(20, first_name='Участник')
+        base = 'https://api.example.net/v1'
+        key = 'sk-' + 'samplevalue0123456789'
+
+        def private(id, text):
+            message = types.Message(id, types.PeerUser(20), datetime.now(timezone.utc), text,
+                                    from_id=types.PeerUser(20))
+            return SimpleNamespace(id=id, chat_id=20, message=message, raw_text=text, mentioned=False,
+                                   is_reply=False, is_group=False, is_private=True,
+                                   get_sender=AsyncMock(return_value=sender), get_chat=AsyncMock(return_value=sender))
+
+        self.tg.send = AsyncMock(side_effect=[21, 22])
+        catalog = ProbeResult('Каталог моделей доступен · найдено 2', 200, catalog=True,
+                              model_ids=('demo/first', 'demo/second'), model_count=2)
+        with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(return_value=catalog)) as probe:
+            await self.tg.on_message(private(11, f'Проверь API {base}\n{key}'))
+            answer = self.tg.send.call_args.args[1]
+            self.assertIn('`demo/first`, `demo/second`', answer)
+            calls_before = self.rt.model.completion.await_count
+            follow_up = private(12, 'какие модели там')
+            await self.tg.on_message(follow_up)
+            await self.tg.on_message(follow_up)
+        probe.assert_awaited_once_with(base, key)
+        self.assertEqual(self.tg.send.await_count, 2)
+        self.assertEqual(self.rt.model.completion.await_count, calls_before)
+        self.assertIn('`demo/first`, `demo/second`', self.tg.send.call_args.args[1])
+        self.assertNotIn(key, repr(self.tg.api_checks.recent_catalogs))
+        stranger = self.event(60, 'Даша, какие модели там', sender=21)
+        self.assertFalse(await self.tg.api_checks.handle(stranger, await stranger.get_sender()))
 
     async def test_supplied_key_in_api_topic_is_never_stored_or_attached(self):
         self.chat.forum = True

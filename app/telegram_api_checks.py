@@ -22,7 +22,7 @@ from .group_api_search import (
     search_topic_apis,
 )
 from .group_conversation import topic_root_reply
-from .privacy import inline_api_keys
+from .privacy import inline_api_keys, redact_credentials
 from .topic_api_keys import (
     CheckedTopicKeys, api_base, keys_from_topic_posts, matches_topic_api, published_post_pairs, topic_keys,
     topic_posts_enabled,
@@ -39,10 +39,17 @@ SHORT_DETAILS = re.compile(r'(?:эндпоинт\w*\s+(?:и\s+)?(?:api|апи)|'
                            r'(?:api|апи)\s+(?:и\s+)?эндпоинт\w*)[\s.!?]*', re.I)
 ONLY_WORKING = re.compile(r'\bтолько\s+(?:рабоч\w*|работающ\w*|доступн\w*)\b', re.I)
 CHECK_ALL = re.compile(r'\bпроверь(?:те)?\s+все\b', re.I)
+CATALOG_FOLLOW_UP = re.compile(
+    r'^(?:(?:а\s+)?какие\s+(?:там\s+)?модели(?:\s+(?:там|есть|доступны|нашла))?'
+    r'|(?:покажи\s+)?(?:список|названия|id)\s+моделей|(?:покажи|перечисли)\s+модели)[\s.!?]*$', re.I)
 KEY_TARGET = re.compile(r'\b(?:от|для)\s+([a-z][a-z0-9._-]{1,39})(?![a-z0-9._-])', re.I)
 MAX_ENDPOINTS = 4
 MAX_ALL_ENDPOINTS = 12
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
+MAX_MODEL_IDS = 80
+CATALOG_CONTEXT_TTL = 900
+MAX_CATALOG_CONTEXTS = 128
+MODEL_ID = re.compile(r'[\w][\w.:/@+~\-]{0,119}')
 GLOBAL_IPV6 = ipaddress.ip_network('2000::/3')
 CATALOG_BASE = re.compile(r'^(/(?:[a-z0-9._-]+/)*v1)(?=/|$)', re.I)
 VERIFY_TOOL = {'type': 'function', 'function': {
@@ -59,6 +66,8 @@ class ProbeResult:
     text: str
     status_code: int = 0
     catalog: bool = False
+    model_ids: tuple[str, ...] = ()
+    model_count: int = 0
 
     @property
     def verified(self):
@@ -76,6 +85,27 @@ class CheckTarget:
 class CheckReport:
     text: str
     bases_with_keys: tuple[str, ...] = ()
+    catalogs: tuple[tuple[CheckTarget, ProbeResult], ...] = ()
+
+
+@dataclass(frozen=True)
+class RecentCatalogs:
+    request_id: int
+    expires: float
+    catalogs: tuple[tuple[CheckTarget, ProbeResult], ...]
+    report_id: int | None
+
+
+def catalog_excerpt(result, limit, *, budget=2700):
+    models = result.model_ids[:limit]
+    while models:
+        line = ', '.join(f'`{model}`' for model in models)
+        if len(line) <= budget:
+            break
+        models = models[:-1]
+    if not models:
+        return ''
+    return line + (f' · показано {len(models)} из {result.model_count}' if len(models) < result.model_count else '')
 
 
 def check_targets(urls):
@@ -157,7 +187,7 @@ async def probe(url, *, catalog=False, key=''):
                                                  extensions={'sni_hostname': parsed.hostname}) as response:
                             code = response.status_code
                             if catalog and code == 200:
-                                return await read_catalog(response)
+                                return await read_catalog(response, key=key)
                             return ProbeResult(describe_status(code, catalog=catalog, authenticated=bool(key)), code)
                     except httpx.ConnectError:
                         continue
@@ -170,7 +200,7 @@ async def probe(url, *, catalog=False, key=''):
         return ProbeResult('сервер не ответил вовремя или соединение прервалось')
 
 
-async def read_catalog(response):
+async def read_catalog(response, *, key=''):
     raw = bytearray()
     async for chunk in response.aiter_bytes(chunk_size=8192):
         raw.extend(chunk)
@@ -179,13 +209,17 @@ async def read_catalog(response):
     try:
         body = json.loads(raw)
         data = body.get('data', body.get('models', [])) if isinstance(body, dict) else []
-        count = sum(isinstance(item, dict) and isinstance(item.get('id'), str) and bool(item['id'])
-                    for item in data) if isinstance(data, list) else 0
+        model_ids = tuple(dict.fromkeys(
+            name for item in data if isinstance(item, dict)
+            and isinstance(name := item.get('id'), str) and MODEL_ID.fullmatch(name)
+            and '://' not in name and not (key and key in name) and redact_credentials(name) == name
+        )) if isinstance(data, list) else ()
     except (ValueError, UnicodeError):
-        count = 0
-    if not count:
+        model_ids = ()
+    if not model_ids:
         return ProbeResult('Сервер ответил, но список моделей не получен', 200)
-    return ProbeResult(f'Каталог моделей доступен · найдено {count}', 200, catalog=True)
+    return ProbeResult(f'Каталог моделей доступен · найдено {len(model_ids)}', 200, catalog=True,
+                       model_ids=model_ids[:MAX_MODEL_IDS], model_count=len(model_ids))
 
 
 def describe_status(code, *, catalog=False, authenticated=False):
@@ -216,6 +250,38 @@ class TelegramApiChecks:
         self.model = None
         self.slots = asyncio.Semaphore(2)
         self.seen_requests = {}
+        self.recent_catalogs = {}
+
+    def claim_request(self, event):
+        now = time.monotonic()
+        self.seen_requests = {key: until for key, until in self.seen_requests.items() if until > now}
+        request_id = (event.chat_id, event.id)
+        if request_id in self.seen_requests:
+            return False
+        self.seen_requests[request_id] = now + 300
+        return True
+
+    def remember_catalogs(self, context, message_id, catalogs, report_id):
+        stored = self.recent_catalogs.get(context)
+        if stored and stored.request_id > message_id:
+            return
+        self.recent_catalogs.pop(context, None)
+        self.recent_catalogs[context] = RecentCatalogs(message_id, time.monotonic() + CATALOG_CONTEXT_TTL,
+                                                       catalogs, report_id)
+        if len(self.recent_catalogs) > MAX_CATALOG_CONTEXTS:
+            del self.recent_catalogs[next(iter(self.recent_catalogs))]
+
+    @staticmethod
+    def catalog_follow_up(catalogs):
+        if not catalogs:
+            return 'В последней проверке список моделей не подтвердился.'
+        sections = []
+        budget = max(120, (3500 - sum(len(target.host) + 35 for target, _ in catalogs)) // len(catalogs))
+        for target, result in catalogs:
+            line = catalog_excerpt(result, MAX_MODEL_IDS, budget=budget)
+            if line:
+                sections.append(f'**{target.host}**\n{line}')
+        return '\n\n'.join(sections) if sections else 'В последней проверке список моделей не подтвердился.'
 
     async def referenced_posts(self, chat, source, reply, since):
         ids = api_source_ids(chat, source, reply)
@@ -331,6 +397,7 @@ class TelegramApiChecks:
         address = re.match(r'^\s*(?:' + prefix + r')[,\s:]+', text, re.I) if prefix else None
         command = text[address.end():] if address else text.lstrip()
         request_keys = inline_api_keys(command) if CHECK.match(command) else ()
+        catalog_question = bool(CATALOG_FOLLOW_UP.fullmatch(command))
         source_access = event.is_group and topic_posts_enabled(tg.store, event.chat_id, api_topic(None, source) or 1)
         explicit_search = parse_api_search(command) if event.is_group else None
         search = explicit_search or (parse_api_search(command, topic_default=True) if source_access else None)
@@ -346,7 +413,7 @@ class TelegramApiChecks:
                                   or FIND_ABOVE.search(command))
         direct_url = source_access and any(api_endpoint_urls(source, explicit=True))
         agent_candidate = source_access and (API.search(command) or ASK_KEY.search(command) or direct_url or replying)
-        if (not (agent_candidate or check or search is not None or follow_up or short_details or key_request)
+        if (not (agent_candidate or check or search is not None or follow_up or short_details or key_request or catalog_question)
                 or not isinstance(sender, types.User) or sender.bot
                 or source.fwd_from or source.via_bot_id or source.edit_date or not source.date
                 or abs(time.time() - source.date.timestamp()) > 300
@@ -354,7 +421,7 @@ class TelegramApiChecks:
                 or tg.store.dialog_blocked(event.chat_id) or tg.store.dialog_blocked(sender.id)):
             return False
         has_target = bool(API.search(command) or THESE.match(command) or message_urls(source))
-        if not (agent_candidate or has_target or replying or key_request):
+        if not (agent_candidate or has_target or replying or key_request or catalog_question):
             return False
         direct = ((address and not text.lstrip().startswith('@') and settings['group_names_enabled'])
                   or (event.mentioned and settings['group_mentions_enabled']))
@@ -362,6 +429,23 @@ class TelegramApiChecks:
         if (event.is_group and not direct and not
                 (reply and reply.sender_id == tg.account_id and settings['group_replies_enabled'])):
             return False
+        if catalog_question:
+            scope = tg.store.dialog_scope(event.chat_id, 0)
+            context = (scope, sender.id, api_topic(None, source))
+            stored = self.recent_catalogs.get(context)
+            reply_is_report = reply and reply.sender_id == tg.account_id and (reply.message or '').startswith('Проверка API')
+            if (stored and stored.expires > time.monotonic() and stored.request_id < event.id
+                    and (not reply_is_report or reply.id == stored.report_id)):
+                answer = self.catalog_follow_up(stored.catalogs)
+            elif reply_is_report:
+                answer = 'Список из этой проверки уже недоступен. Повтори проверку API, чтобы получить названия моделей.'
+            else:
+                return False
+            if not tg.store.contact(event.chat_id)['enabled']:
+                return True
+            if self.claim_request(event):
+                await tg.send(event.chat_id, answer[:3800], immediate=True, reply_to=event.id)
+            return True
         quoted_api = reply and (API.search(reply.message or '') or any(api_endpoint_urls(reply)))
         agent_mode = agent_candidate and (API.search(command) or ASK_KEY.search(command) or direct_url or quoted_api)
         if not (agent_mode or has_target or key_request) and not quoted_api:
@@ -374,16 +458,14 @@ class TelegramApiChecks:
         if not tg.store.contact(event.chat_id)['enabled']:
             return True
 
-        now = time.monotonic()
-        self.seen_requests = {key: until for key, until in self.seen_requests.items() if until > now}
-        request_id = (event.chat_id, event.id)
-        if request_id in self.seen_requests:
+        if not self.claim_request(event):
             return True
-        self.seen_requests[request_id] = now + 300
         scope = tg.store.dialog_scope(event.chat_id, 0)
+        context = (scope, sender.id, api_topic(None, source))
         reset = tg.store.rows('SELECT started FROM dialog_contexts WHERE contact_id=? AND sender_id=0', (event.chat_id,))
         async with self.slots:
             if request_keys:
+                catalogs = ()
                 base = inline_check_base(command)
                 if len(request_keys) != 1 or not base:
                     answer = 'Для проверки с ключом пришли один ключ и один публичный HTTPS-адрес API с /v1 в том же сообщении.'
@@ -391,12 +473,13 @@ class TelegramApiChecks:
                     answer = 'Для проверки напиши адрес и ключ в своём сообщении без цитаты.'
                 else:
                     report = await self.check_answer([base], limit=1, keys={base: request_keys[0]})
-                    answer = report.text
+                    answer, catalogs = report.text, report.catalogs
                 settings = tg.store.settings()
                 if (tg.store.scope_active(scope) and settings['enabled']
                         and not tg.store.dialog_blocked(event.chat_id)
                         and (not event.is_group or settings['group_enabled'])):
-                    await tg.send(event.chat_id, answer[:3800], immediate=True, reply_to=event.id)
+                    report_id = await tg.send(event.chat_id, answer[:3800], immediate=True, reply_to=event.id)
+                    self.remember_catalogs(context, event.id, catalogs, report_id)
                 return True
             if agent_mode:
                 from .topic_api_agent import TopicAgentReply, TopicApiAgent
@@ -411,14 +494,23 @@ class TelegramApiChecks:
                     result = TopicAgentReply('Не успела завершить запрос по API. Попробуй ещё раз чуть позже.')
                 settings = tg.store.settings()
                 if tg.store.scope_active(scope) and settings['enabled'] and settings['group_enabled']:
-                    await tg.send(event.chat_id, result.text[:2500] if result.attachment else result.text[:3800],
-                                  immediate=True, reply_to=event.id, **(
-                                      {'checked_topic_keys': result.attachment} if result.attachment else {}
-                                  ))
+                    answer = result.text
+                    if result.catalogs is not None:
+                        for target, result_catalog in result.catalogs:
+                            excerpt = catalog_excerpt(result_catalog, 3, budget=280)
+                            if excerpt:
+                                answer += f'\n\n**Модели · {target.host}**\n{excerpt}'
+                    report_id = await tg.send(event.chat_id, answer[:2500] if result.attachment else answer[:3800],
+                                              immediate=True, reply_to=event.id, **(
+                                                  {'checked_topic_keys': result.attachment} if result.attachment else {}
+                                              ))
+                    if result.catalogs is not None:
+                        self.remember_catalogs(context, event.id, result.catalogs, report_id)
                 return True
             published_api = None
             topic_post_keys = None
             checked_topic_keys = None
+            catalogs = None
             try:
                 async with asyncio.timeout(15):
                     chat = await event.get_chat()
@@ -461,6 +553,7 @@ class TelegramApiChecks:
                                                      only_working=bool(ONLY_WORKING.search(command)), keys=keys,
                                                      show_key_availability=source_access)
                     answer = report.text
+                    catalogs = report.catalogs
                     if source_access and report.bases_with_keys:
                         checked_topic_keys = CheckedTopicKeys.from_check(
                             api_topic(chat, source), post_ids, since, report.bases_with_keys, keys
@@ -475,8 +568,10 @@ class TelegramApiChecks:
                     shared['topic_post_keys'] = topic_post_keys
                 elif published_api:
                     shared['published_api'] = published_api
-                await tg.send(event.chat_id, answer[:2500] if shared else answer[:3800],
-                              immediate=True, reply_to=event.id, **shared)
+                report_id = await tg.send(event.chat_id, answer[:2500] if shared else answer[:3800],
+                                          immediate=True, reply_to=event.id, **shared)
+                if catalogs is not None:
+                    self.remember_catalogs(context, event.id, catalogs, report_id)
         return True
 
     async def ask_agent(self, messages, *, tool_schema=None):
@@ -559,10 +654,14 @@ class TelegramApiChecks:
         lines = [f'**Проверка API · {started}**', intro]
         for target, result in visible:
             lines += ['', f'**{target.host}**', result.text, f'[Адрес API]({target.url})']
+            excerpt = catalog_excerpt(result, 5 if len(visible) == 1 else 3, budget=280)
+            if excerpt:
+                lines.append('**Модели** ' + excerpt)
             if show_key_availability and result.verified and target.catalog_base not in keys:
                 lines.append('Подходящего ключа из этой темы нет.')
         if len(all_targets) > limit:
             lines += ['', f'Проверены первые {len(results)} сервисов из {len(all_targets)}.']
         confirmed = tuple(target.catalog_base for target, result in visible
                           if result.verified and target.catalog_base in keys)
-        return CheckReport('\n'.join(lines + ['', 'Генерацию не запускала.']), confirmed)
+        catalogs = tuple((target, result) for target, result in results if result.model_ids)
+        return CheckReport('\n'.join(lines + ['', 'Генерацию не запускала.']), confirmed, catalogs)

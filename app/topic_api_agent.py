@@ -9,7 +9,7 @@ from telethon import errors
 
 from .group_api_search import api_entries, api_history, api_message_prefix, api_topic, in_api_topic
 from .privacy import redact_credentials
-from .telegram_api_checks import check_targets
+from .telegram_api_checks import CheckTarget, ProbeResult, check_targets
 from .topic_api_keys import CheckedTopicKeys
 
 
@@ -52,6 +52,7 @@ TOOLS = [
 class TopicAgentReply:
     text: str
     attachment: CheckedTopicKeys | None = None
+    catalogs: tuple[tuple[CheckTarget, ProbeResult], ...] | None = None
 
 
 class TopicApiAgent:
@@ -64,6 +65,7 @@ class TopicApiAgent:
         self.keys = {}
         self.post_ids = ()
         self.checked = {}
+        self.catalogs = None
         self.selected = set()
 
     async def find(self, args):
@@ -122,6 +124,13 @@ class TopicApiAgent:
         chosen, targets = await self.select(args)
         if name == 'verify_topic_apis':
             results = await self.checks.run_checks(targets, self.keys)
+            if self.catalogs is None:
+                self.catalogs = {}
+            for target, result in results:
+                if result.model_ids:
+                    self.catalogs[target.url] = (target, result)
+                else:
+                    self.catalogs.pop(target.url, None)
             self.checked.update((target.host, result.verified) for target, result in results)
             return [{'host': target.host, 'status': result.text, 'catalog_confirmed': result.verified,
                      'generation_tested': False} for target, result in results]
@@ -137,7 +146,8 @@ class TopicApiAgent:
             urlsplit(base).hostname, True
         ))
         attachment = CheckedTopicKeys.from_check(self.topic, self.post_ids, self.since, bases, self.keys) if bases else None
-        return TopicAgentReply(redact_credentials(text), attachment)
+        return TopicAgentReply(redact_credentials(text), attachment,
+                               tuple(self.catalogs.values()) if self.catalogs is not None else None)
 
     async def run(self):
         context = {'request': redact_credentials(self.command)[:2000]}
@@ -167,4 +177,6 @@ class TopicApiAgent:
                     result = {'error': 'Инструмент не смог выполнить запрос. Попробуй уточнить параметры или сообщи об ограничении.'}
                 messages.append({'role': 'tool', 'tool_call_id': call['id'],
                                  'content': redact_credentials(json.dumps(result, ensure_ascii=False))})
-        return TopicAgentReply('Сейчас не смогла завершить ответ по API. Попробуй повторить запрос чуть позже.')
+        catalogs = tuple(self.catalogs.values()) if self.catalogs is not None else None
+        return TopicAgentReply('Сейчас не смогла завершить ответ по API. Попробуй повторить запрос чуть позже.',
+                               catalogs=catalogs)
