@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 from telethon import types
 
+from app.ai import ModelUnavailable
 from app.topic_api_keys import SOURCE_FIELD
 from app.topic_api_moderation import PLAN_VERSION, preview_response
 from tests import test_group_admin as fixtures
@@ -140,16 +141,50 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
         self.client.delete_messages.assert_not_awaited()
         self.assertIn('Привет', self.tg.send.call_args.args[1])
 
-    async def test_failed_classifier_never_creates_a_plan(self):
+    async def test_cleanup_of_bot_and_requester_filters_authors_and_retries_invalid_classification(self):
+        self.enable()
+        bot = self.in_topic(self.message(29, fixtures.SELF, 'Привет!'))
+        owner = self.in_topic(self.message(28, fixtures.OWNER, 'Анекдот про кота'))
+        other = self.in_topic(self.message(27, 10, 'Добрый вечер!'))
+        api = self.in_topic(self.message(26, fixtures.OWNER, 'Эндпоинт: https://api.example.net/v1'))
+        async def history():
+            for message in (bot, owner, other, api):
+                yield message
+        self.client.iter_messages = Mock(return_value=history())
+        self.rt.model.completion.side_effect = [
+            {'content': '{"off_topic_ids":[29,28,27]}'},
+            {'content': '```json\n{"off_topic_ids":[29,28]}\n```'},
+        ]
+        event = self.cleanup_event('удали также свои и мои сообщения не по теме публикации ключей', id=60)
+        self.tg.api_checks.handle = AsyncMock(side_effect=AssertionError('Cleanup must bypass the API agent'))
+        await self.tg.on_message(event)
+        self.tg.api_checks.handle.assert_not_awaited()
+        self.assertIn('Твои и мои сообщения', self.tg.send.call_args.args[1])
+        self.assertEqual(self.rt.model.completion.await_count, 2)
+        for call in self.rt.model.completion.call_args_list:
+            data = json.loads(call.args[0][-1]['content'])
+            self.assertEqual({row['id'] for row in data}, {28, 29})
+        self.client.delete_messages.assert_not_awaited()
+        self.client.get_messages.side_effect = lambda chat, ids: [bot, owner, other, api]
+        self.client.delete_messages.return_value = [types.messages.AffectedMessages(1, 1)]
+        confirmation = self.event('Да, удаляй', id=61)
+        self.in_topic(confirmation.message, reply=70)
+        await self.tg.on_message(confirmation)
+        self.client.delete_messages.assert_awaited_once_with(self.chat, [29, 28], revoke=True)
+
+    async def test_unavailable_model_never_creates_a_plan_and_explains_the_failure(self):
         self.enable()
         async def history():
             yield self.in_topic(self.message(29, 10, 'Привет!'))
         self.client.iter_messages = Mock(return_value=history())
-        self.rt.model.completion.side_effect = ValueError('Provider offline')
+        self.rt.model.completion.side_effect = ModelUnavailable('Provider offline')
         event = self.cleanup_event(id=60)
-        await self.admin.api_moderation.handle(event, await event.get_sender())
+        with self.assertLogs('app.topic_api_moderation', level='WARNING') as logs:
+            await self.admin.api_moderation.handle(event, await event.get_sender())
         self.assertEqual(self.store.rows('SELECT preview_id FROM api_topic_cleanup_plans'), [])
         self.client.delete_messages.assert_not_awaited()
+        self.assertIn('ModelUnavailable', logs.output[0])
+        self.assertIn('Модель не ответила', self.tg.send.call_args.args[1])
         self.assertIn('Ничего не удалила', self.tg.send.call_args.args[1])
 
     async def test_old_preview_cannot_delete_after_policy_change(self):

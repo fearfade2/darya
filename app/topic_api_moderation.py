@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import time
 
@@ -15,10 +16,16 @@ from .privacy import redact_credentials
 from .topic_api_keys import topic_posts_enabled
 
 
+logger = logging.getLogger(__name__)
+
+CLEANUP_VERB = r'(?:очисти(?:ть)?|почисти(?:ть)?|удали(?:ть)?|удалять|убери|убрать)'
 CLEANUP = re.compile(
-    r'^(?:очисти(?:ть)?|почисти(?:ть)?|удали(?:ть)?|удалять|убери|убрать)\b.*'
+    rf'^{CLEANUP_VERB}\b.*'
     r'\b(?:не по теме|оффтоп\w*|флуд\w*|кроме\s+(?:публикаци\w*\s+)?(?:ключ\w*|api\b|апи\b|эндпоинт\w*))',
     re.I | re.S)
+CLEANUP_AUTHORS = re.compile(
+    rf'^{CLEANUP_VERB}\s+(?:(?:также|только|ещ[её]|вс[её])\s+)*'
+    r'((?:свои|твои|мои|наши)(?:\s+и\s+(?:свои|твои|мои))?)\s+(?:сообщения|реплики)\b', re.I)
 CONFIRM = re.compile(r'^(?:да\s+)?подтверждаю(?:\s+(?:очистку|удаление))?$')
 CANCEL = re.compile(r'^(?:(?:нет|да но)\s+)?(?:отмена|отмени(?: очистку)?|не удаляй)$')
 REMOVE_VERB = r'(?:удали|удаляй|убери|очищай|выполняй)'
@@ -34,11 +41,16 @@ MODEL_PUBLICATION = re.compile(r'^\s*(?:доступные\s+)?(?:модели|m
 MODERATION_REPLY = re.compile(
     r'^(?:предпросмотр очистки|очистку отменила|удалила сообщений|старый предпросмотр|'
     r'критерий принят|что считать [«"]не по теме|не нашла явно лишних сообщений|'
-    r'чтобы подтвердить очистку|срок предпросмотра истёк|сначала нужен предпросмотр очистки)', re.I)
+    r'чтобы подтвердить очистку|срок предпросмотра истёк|сначала нужен предпросмотр очистки|'
+    r'среди выбранных сообщений|модель не ответила при отборе сообщений|модель вернула неполный список)', re.I)
 PLAN_TTL = 900
 PLAN_VERSION = 2
 MAX_DELETE = 100
 CLASSIFICATION_BATCH = 32
+
+
+class InvalidCleanupClassification(ValueError):
+    pass
 
 
 def strip_address(text, names):
@@ -105,6 +117,22 @@ def signature(message):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def parse_off_topic_ids(content, allowed):
+    if not isinstance(content, str):
+        return None
+    content = content.strip()
+    if content.startswith('```') and content.endswith('```') and '\n' in content:
+        content = content.split('\n', 1)[1][:-3].strip()
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    ids = data.get('off_topic_ids') if isinstance(data, dict) else None
+    if isinstance(ids, list) and all(type(mid) is int and mid in allowed for mid in ids):
+        return set(ids)
+    return None
+
+
 class TopicApiModeration:
     def __init__(self, admin):
         self.admin = admin
@@ -138,24 +166,43 @@ class TopicApiModeration:
              'Используй только ID из списка.'},
             {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)},
         ]
-        result = await self.admin.runtime.model.completion(request, with_tools=False, json_object=True,
-                                                          max_tokens=500, max_seconds=32, tool_schema=[])
-        ids = json.loads(result.get('content') or '{}').get('off_topic_ids')
         allowed = {message.id for message in batch}
-        if not isinstance(ids, list) or any(type(mid) is not int or mid not in allowed for mid in ids):
-            raise ValueError('Модель не вернула список для очистки.')
-        return set(ids)
+        for attempt in range(2):
+            result = await self.admin.runtime.model.completion(
+                request, with_tools=False, json_object=True, temperature=0,
+                max_tokens=700, max_seconds=32 if attempt == 0 else 20, tool_schema=[])
+            ids = parse_off_topic_ids(result.get('content'), allowed)
+            if ids is not None:
+                return ids
+        raise InvalidCleanupClassification()
 
-    async def preview(self, event, sender, chat, topic, scope):
+    async def preview(self, event, sender, chat, topic, scope, text):
         await self.admin.require_right(chat, 'delete_messages')
         self.guard(event, sender, topic, scope)
+        authors = CLEANUP_AUTHORS.match(text)
+        target_ids = None
+        author_label = ''
+        if authors:
+            who = set(authors[1].casefold().split())
+            target_ids = set()
+            if who & {'мои', 'наши'}:
+                target_ids.add(sender.id)
+                author_label = 'Твои сообщения'
+            if who & {'свои', 'твои', 'наши'}:
+                if not self.telegram.account_id:
+                    raise ValueError('Не смогла определить свой аккаунт. Повтори команду очистки чуть позже.')
+                target_ids.add(self.telegram.account_id)
+                author_label = 'Твои и мои сообщения' if author_label else 'Мои сообщения'
         reset = self.store.rows('SELECT started FROM dialog_contexts WHERE contact_id=? AND sender_id=0', (event.chat_id,))
         since = reset[0]['started'] if reset else 0
         messages = {message.id: message async for message in api_history(self.telegram.client, chat, event.message, since)}
         names = self.names()
-        candidates = [message for message in messages.values() if not protected(message, names)]
+        candidates = [message for message in messages.values()
+                      if (target_ids is None or message.sender_id in target_ids) and not protected(message, names)]
         if not candidates:
-            await self.telegram.send(event.chat_id, 'Не нашла явно лишних сообщений в просмотренной истории.',
+            result = ('Среди выбранных сообщений ничего лишнего не нашла.' if target_ids is not None
+                      else 'Не нашла явно лишних сообщений в просмотренной истории.')
+            await self.telegram.send(event.chat_id, result,
                                      immediate=True, reply_to=event.id)
             return
         batches = [candidates[i:i + CLASSIFICATION_BATCH] for i in range(0, len(candidates), CLASSIFICATION_BATCH)]
@@ -166,8 +213,9 @@ class TopicApiModeration:
         chosen = [message for message in candidates if message.id in off_topic][:MAX_DELETE]
         self.guard(event, sender, topic, scope)
         if not chosen:
-            await self.telegram.send(event.chat_id, f'Разобрала {len(candidates)} реплик. Явного оффтопа не нашла.',
-                                     immediate=True, reply_to=event.id)
+            result = (f'Среди выбранных сообщений ничего лишнего не нашла. Просмотрено: {len(candidates)}.'
+                      if target_ids is not None else f'Разобрала {len(candidates)} реплик. Явного оффтопа не нашла.')
+            await self.telegram.send(event.chat_id, result, immediate=True, reply_to=event.id)
             return
         prefix = api_message_prefix(chat, event.message)
         examples = []
@@ -177,7 +225,8 @@ class TopicApiModeration:
             examples.append('• ' + snippet + link)
         example = '\n'.join(examples)
         more = '\nПоказываю первую сотню кандидатов.' if len(off_topic) > len(chosen) else ''
-        text = (f'**Предпросмотр очистки**\nПредлагаю удалить {len(chosen)} сообщений. '
+        scope_line = f'{author_label}\n\n' if author_label else ''
+        text = (f'**Предпросмотр очистки**\n{scope_line}Предлагаю удалить {len(chosen)} сообщений. '
                 f'Разобрала {len(candidates)} из {len(messages)} сообщений. '
                 f'Служебные записи и публикации с данными API исключены.\n\nПримеры:\n{example}{more}\n\n'
                 'Если список подходит, ответь на это сообщение **«Да, удаляй»** в течение 15 минут.')
@@ -275,7 +324,7 @@ class TopicApiModeration:
                 if not getattr(chat, 'forum', False) or utils.get_peer_id(chat) != event.chat_id:
                     return True
                 if cleanup:
-                    await self.preview(event, sender, chat, topic, scope)
+                    await self.preview(event, sender, chat, topic, scope, text)
                 elif preview_reply:
                     removed = await self.apply(event, sender, chat, topic, scope, plan)
                     result = f'Удалила сообщений: {removed}.' if removed else 'Подтверждённые сообщения уже недоступны или изменились.'
@@ -287,8 +336,18 @@ class TopicApiModeration:
                                              f'Чтобы подтвердить очистку, ответь прямо на {preview} «Да, удаляй». '
                                              'Удалю сообщения из этого списка.',
                                              immediate=True, reply_to=event.id)
-        except ExceptionGroup:
-            await self.telegram.send(event.chat_id, 'Не смогла разобрать историю темы. Ничего не удалила.',
+        except ExceptionGroup as exc:
+            from .ai import ModelConnectionError, model_error_label
+
+            logger.warning('Topic cleanup classification failed: %s',
+                           ', '.join(sorted({model_error_label(error) for error in exc.exceptions})))
+            if exc.subgroup(ModelConnectionError):
+                result = 'Модель не ответила при отборе сообщений. Повтори команду очистки чуть позже.'
+            elif exc.subgroup(InvalidCleanupClassification):
+                result = 'Модель вернула неполный список. Повтори команду очистки.'
+            else:
+                result = 'Не смогла разобрать историю темы.'
+            await self.telegram.send(event.chat_id, f'{result} Ничего не удалила.',
                                      immediate=True, reply_to=event.id)
         except (ValueError, errors.RPCError, TimeoutError, OSError) as exc:
             fallback = ('Очистка прервана. Если удаление успело начаться, проверь тему перед повтором.'
