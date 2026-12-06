@@ -85,6 +85,9 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
                         'Да, всё кроме публикаций ключей удали', 'Да, удали все кроме ключей и моделей'):
             self.assertEqual(preview_response(wording), 'confirm', wording)
         self.assertEqual(preview_response('да, но не удаляй'), 'cancel')
+        self.assertEqual(preview_response('нет'), 'cancel')
+        self.assertEqual(preview_response('нет там еще есть сообщения не по теме'), 'review')
+        self.assertIsNone(preview_response('нет, там больше нет сообщений не по теме'))
         self.assertEqual(preview_response('да, удали еще сообщения в другой теме'), 'clarify')
         self.assertIsNone(preview_response('удали?'))
 
@@ -171,6 +174,48 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
         self.in_topic(confirmation.message, reply=70)
         await self.tg.on_message(confirmation)
         self.client.delete_messages.assert_awaited_once_with(self.chat, [29, 28], revoke=True)
+
+    async def test_reply_about_missed_messages_replaces_legacy_preview_for_the_same_authors(self):
+        self.enable()
+        bot = self.in_topic(self.message(29, fixtures.SELF, 'Привет!'))
+        owner = self.in_topic(self.message(28, fixtures.OWNER, 'Анекдот про кота'))
+        other = self.in_topic(self.message(27, 10, 'Добрый вечер!'))
+        error = self.in_topic(self.message(26, fixtures.SELF, 'Не смогла разобрать историю темы. Ничего не удалила.'))
+
+        async def history():
+            for message in (bot, owner, other, error):
+                yield message
+
+        self.client.iter_messages = Mock(side_effect=lambda *args, **kwargs: history())
+        self.rt.model.completion.side_effect = [
+            {'content': '{"off_topic_ids":[29]}'},
+            {'content': '{"off_topic_ids":[29,28]}'},
+        ]
+        self.tg.api_checks.handle = AsyncMock(side_effect=AssertionError('Cleanup must bypass the API agent'))
+        source = self.cleanup_event('удали также свои и мои сообщения не по теме публикации ключей', id=60)
+        await self.tg.on_message(source)
+        plan = self.store.rows('SELECT fingerprints FROM api_topic_cleanup_plans')[0]
+        data = json.loads(plan['fingerprints'])
+        self.assertEqual(data.pop('authors'), [fixtures.OWNER, fixtures.SELF])
+        self.store.execute('UPDATE api_topic_cleanup_plans SET fingerprints=?', (json.dumps(data),))
+        self.client.get_messages.side_effect = lambda chat, ids: source.message
+
+        feedback = self.event('нет там еще есть сообщения не по теме', id=71)
+        self.in_topic(feedback.message, reply=70)
+        await self.tg.on_message(feedback)
+        self.tg.api_checks.handle.assert_not_awaited()
+        request = self.rt.model.completion.call_args.args[0]
+        self.assertIn('Перепроверь каждый пункт', request[0]['content'])
+        self.assertEqual({row['id'] for row in json.loads(request[-1]['content'])}, {28, 29})
+        plan = self.store.rows('SELECT preview_id, fingerprints FROM api_topic_cleanup_plans')[0]
+        self.assertEqual(plan['preview_id'], 71)
+        self.assertEqual(set(json.loads(plan['fingerprints'])['items']), {'28', '29'})
+        self.assertIn('Твои и мои сообщения', self.tg.send.call_args.args[1])
+
+        rejected = self.event('Да, удаляй', id=73)
+        self.in_topic(rejected.message, reply=70)
+        await self.tg.on_message(rejected)
+        self.client.delete_messages.assert_not_awaited()
 
     async def test_unavailable_model_never_creates_a_plan_and_explains_the_failure(self):
         self.enable()
