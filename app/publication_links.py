@@ -47,4 +47,4 @@ def clean_publication_links(text):
         while url.endswith(')') and url.count(')') > url.count('('):
             url = url[:-1]
         return clean_referral_url(url) + value[len(url):]
-    return re.sub(r'https?://[^\s<>"«»]+', replace, text)
+    return re.sub(r'https?://[^\s<>"`«»]+', replace, text)

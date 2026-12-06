@@ -348,11 +348,11 @@ class TelegramPublicationTests(TelegramFixture):
         result=await self.monitor.command({'action':'monitor_source','target':'@source_test',**values},lambda:None,actor_id=OWNER,chat_id=GROUP)
         return self.pub.feed(result['feed_id'])
 
-    async def draft(self,feed,topic=18):
+    async def draft(self,feed,topic=18,text='Полезный материал об автоматизации.'):
         await self.pub.collect(feed,lambda:None)
         id=self.store.rows('SELECT id FROM publication_items WHERE feed_id=? ORDER BY id DESC LIMIT 1',(feed['id'],))[0]['id']
         item=self.store.rows('SELECT * FROM publication_items WHERE id=?',(id,))[0]
-        self.replies({'publish':True,'text':'Полезный материал об автоматизации.','source_ids':[id],
+        self.replies({'publish':True,'text':text,'source_ids':[id],
             **({'links':material_links(item)[:4]} if not feed['config'].get('include_attribution',True) else {}),
             **({'topic_id':topic} if feed['config']['routes'] else {})})
         return await self.pub.make_draft(feed,lambda:None)
@@ -395,9 +395,13 @@ class TelegramPublicationTests(TelegramFixture):
         feed=await self.start()
         self.items.extend([self.msg(11,'Настройка workflow',photo=True,grouped=99),self.msg(12,photo=True,grouped=99)])
         self.client.send_file.return_value=[message(501),message(502)]
-        post=await self.draft(feed)
+        post=await self.draft(feed,text='**Настройка workflow**')
         await self.pub.publish(post)
         self.assertEqual(len(self.client.send_file.call_args.args[1]),2)
+        sent=self.client.send_file.call_args.kwargs
+        self.assertEqual(sent['caption'],['Настройка workflow',''])
+        self.assertIsInstance(sent['formatting_entities'][0][0],types.MessageEntityBold)
+        self.assertEqual(sent['formatting_entities'][1],[])
         self.assertEqual(len(self.store.rows('SELECT * FROM publication_items')),1)
 
     async def test_document_is_attached_without_executing_or_downloading_it(self):
@@ -655,8 +659,9 @@ class TelegramPublicationTests(TelegramFixture):
         feed=await self.start();self.items.append(self.msg(11,'Сценарий n8n'))
         await self.pub.collect(feed,lambda:None)
         item=self.store.rows('SELECT id FROM publication_items')[0]['id']
-        for text in ['Смотри https://invented.example','Полезный сценарий.\nИсточник: группа']:
-            self.replies({'publish':True,'text':text,'source_ids':[item],'topic_id':18,'links':[]})
+        for text in ['Смотри https://invented.example','Полезный сценарий.\n**Источник:** группа']:
+            data={'publish':True,'text':text,'source_ids':[item],'topic_id':18,'links':[]}
+            self.replies(data,data)
             with self.assertRaises(ValueError):await self.pub.make_draft(feed,lambda:None)
         self.assertEqual(self.store.rows('SELECT * FROM publication_posts'),[])
 

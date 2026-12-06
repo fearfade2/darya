@@ -44,6 +44,46 @@ class PublicationFixture(TelegramFixture):
         return post
 
 class PublicationTests(PublicationFixture):
+    async def test_source_backed_connection_details_and_telegram_formatting(self):
+        feed=await self.feed(mode='draft',include_attribution=False)
+        await self.pub.collect(feed,lambda:None)
+        base='https://api.example.net/v1'
+        model_page='https://models.example.net/flint-demo'
+        article=('Flint Demo доступна для разбора кода. Опубликованы следующие параметры. '
+                 'Контекст 262 144 токена. Общий лимит бесплатных моделей платформы — 50 запросов в сутки. '
+                 f'Для подключения нужен ключ платформы. Model ID demo/flint:free. Base URL {base}.')
+        self.store.execute('UPDATE publication_items SET text=?,payload=?',
+                           (article,json.dumps({'links':[model_page]})))
+        text=('**Flint Demo для разбора кода**\n'
+              '**Контекст** 262 144 токена\n'
+              '**Квота платформы** 50 запросов в сутки на все бесплатные модели\n\n'
+              '**Для подключения**\n'
+              '- Model ID `demo/flint:free`\n'
+              f'- **Base URL:** `{base}`\n'
+              '- Нужен ключ платформы.')
+        self.replies(
+            {'publish':True,'text':text.replace(base,base+'/invented'),'source_ids':[1],'links':[model_page]},
+            {'publish':True,'text':text,'source_ids':[1],'links':[base,model_page]},
+        )
+        post=await self.pub.make_draft(feed,lambda:None)
+        self.assertEqual(self.rt.model.completion.await_count,2)
+        prompt=self.rt.model.completion.call_args.args[0]
+        self.assertIn('не выдавай лимит платформы за лимит модели',prompt[0]['content'])
+        self.assertIn('262 144',prompt[1]['content'])
+        self.assertIn('validation_error',prompt[-1]['content'])
+        self.client.send_message.assert_not_awaited()
+
+        await self.pub.publish(post)
+        sent=self.client.send_message.call_args
+        self.assertIn('• Base URL: '+base,sent.args[1])
+        self.assertEqual(sent.args[1].count(base),1)
+        self.assertNotIn('`',sent.args[1])
+        self.assertNotIn('**',sent.args[1])
+        self.assertEqual(sent.kwargs['file'].url,model_page)
+        entities=sent.kwargs['formatting_entities']
+        self.assertTrue(any(isinstance(entity,types.MessageEntityBold) for entity in entities))
+        self.assertEqual(sum(isinstance(entity,types.MessageEntityCode) for entity in entities),2)
+
     async def test_referral_links_are_cleaned_before_model_prompt_and_delivery(self):
         feed=await self.feed(mode='draft',include_attribution=False)
         await self.pub.collect(feed,lambda:None)
@@ -233,7 +273,7 @@ class PublicationTests(PublicationFixture):
     async def test_unknown_source_ids_and_invented_links_cannot_be_published(self):
         feed=await self.feed(mode='draft');await self.pub.collect(feed,lambda:None)
         for data in [{'publish':True,'text':'Новость','source_ids':[99]}, {'publish':True,'text':'Смотри https://attacker.example','source_ids':[1]}]:
-            self.replies(data)
+            self.replies(data,data)
             with self.assertRaises(ValueError):await self.pub.make_draft(feed,lambda:None)
         self.assertEqual(self.store.rows('SELECT * FROM publication_posts'),[])
         self.client.send_message.assert_not_awaited()
