@@ -141,8 +141,73 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
         self.client.iter_messages = Mock(return_value=history())
         self.rt.model.completion.return_value = {'content': '{"off_topic_ids":[30]}'}
         self.assertTrue(await self.admin.api_moderation.handle(sender, await sender.get_sender()))
+        self.rt.model.completion.assert_not_awaited()
         self.client.delete_messages.assert_not_awaited()
         self.assertIn('Привет', self.tg.send.call_args.args[1])
+
+    async def test_publications_only_cleans_full_history_after_context_reset_in_batches(self):
+        self.enable()
+        self.store.execute('INSERT INTO dialog_contexts VALUES (?,0,0,?)', (fixtures.CHAT, time.time()+30))
+        chatter = [self.in_topic(self.message(mid, fixtures.OWNER if mid % 2 else fixtures.SELF, 'Привет!'))
+                   for mid in range(600, 94, -1)]
+        api = self.in_topic(self.message(94, fixtures.OWNER, 'Ключ: demo_only_0123456789'))
+        endpoint = self.in_topic(self.message(93, fixtures.SELF, 'POST /chat/completions'))
+        pin = self.in_topic(self.message(92, fixtures.SELF, 'Закреплённое сообщение'))
+        pin.pinned = True
+        attachment = self.in_topic(self.message(91, fixtures.OWNER, ''))
+        attachment.media = types.MessageMediaPhoto(photo=types.PhotoEmpty(111))
+        neighbor = self.in_topic(self.message(90, fixtures.OWNER, 'Привет из другой темы'), topic=43)
+        messages = {message.id: message for message in (*chatter, api, endpoint, pin, attachment, neighbor)}
+
+        async def history():
+            for message in messages.values():
+                yield message
+
+        self.client.iter_messages = Mock(return_value=history())
+        event = self.cleanup_event('удали всё кроме публикаций ключей', id=650)
+        await self.tg.on_message(event)
+        self.client.iter_messages.assert_called_once_with(self.chat, limit=None, max_id=650, reply_to=42)
+        self.assertIn('506 сообщений', self.tg.send.call_args.args[1])
+        self.assertIn('https://t.me/c/123/42/95', self.tg.send.call_args.args[1])
+        self.rt.model.completion.assert_not_awaited()
+        self.client.delete_messages.assert_not_awaited()
+
+        updated = self.in_topic(self.message(96, fixtures.SELF, 'Модели: gpt-demo'))
+        messages[updated.id] = updated
+        self.client.get_messages.side_effect = lambda chat, ids: [messages[mid] for mid in ids]
+        self.client.delete_messages.return_value = [types.messages.AffectedMessages(1, 1)]
+        confirmation = self.event('Да, удаляй', id=651)
+        self.in_topic(confirmation.message, reply=70)
+        await self.tg.on_message(confirmation)
+        batches = [call.args[1] for call in self.client.delete_messages.await_args_list]
+        self.assertEqual(list(map(len, batches)), [100, 100, 100, 100, 100, 5])
+        self.assertEqual({mid for batch in batches for mid in batch}, set(range(95, 601)) - {96})
+        self.assertIn('Удалила сообщений: 505', self.tg.send.call_args.args[1])
+
+    async def test_publications_only_replaces_old_preview_and_includes_both_requested_authors(self):
+        self.enable()
+        self.store.execute('INSERT INTO api_topic_cleanup_plans VALUES (?,?,?,?,?,?,?,?)',
+                           (fixtures.CHAT, 42, fixtures.OWNER, 0, 60, 68,
+                            json.dumps({'version': PLAN_VERSION, 'items': {'29': 'digest'}}), time.time()+300))
+        bot = self.in_topic(self.message(29, fixtures.SELF, 'Не смогла разобрать историю темы.'))
+        owner = self.in_topic(self.message(28, fixtures.OWNER, 'Да, удаляй'))
+        other = self.in_topic(self.message(27, 10, 'Добрый вечер!'))
+        api = self.in_topic(self.message(26, fixtures.OWNER, 'Эндпоинт: https://api.example.net/v1'))
+
+        async def history():
+            for message in (bot, owner, other, api):
+                yield message
+
+        self.client.iter_messages = Mock(return_value=history())
+        event = self.event('удали также свои и мои сообщения не по теме публикации ключей', id=69)
+        self.in_topic(event.message, reply=68)
+        await self.tg.on_message(event)
+        plan = self.store.rows('SELECT preview_id,fingerprints FROM api_topic_cleanup_plans')[0]
+        self.assertEqual(plan['preview_id'], 70)
+        self.assertEqual(set(json.loads(plan['fingerprints'])['items']), {'28', '29'})
+        self.assertIn('Твои и мои сообщения', self.tg.send.call_args.args[1])
+        self.client.delete_messages.assert_not_awaited()
+        self.rt.model.completion.assert_not_awaited()
 
     async def test_cleanup_of_bot_and_requester_filters_authors_and_retries_invalid_classification(self):
         self.enable()
@@ -158,7 +223,7 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
             {'content': '{"off_topic_ids":[29,28,27]}'},
             {'content': '```json\n{"off_topic_ids":[29,28]}\n```'},
         ]
-        event = self.cleanup_event('удали также свои и мои сообщения не по теме публикации ключей', id=60)
+        event = self.cleanup_event('удали также свои и мои сообщения не по теме', id=60)
         self.tg.api_checks.handle = AsyncMock(side_effect=AssertionError('Cleanup must bypass the API agent'))
         await self.tg.on_message(event)
         self.tg.api_checks.handle.assert_not_awaited()
@@ -192,7 +257,7 @@ class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
             {'content': '{"off_topic_ids":[29,28]}'},
         ]
         self.tg.api_checks.handle = AsyncMock(side_effect=AssertionError('Cleanup must bypass the API agent'))
-        source = self.cleanup_event('удали также свои и мои сообщения не по теме публикации ключей', id=60)
+        source = self.cleanup_event('удали также свои и мои сообщения не по теме', id=60)
         await self.tg.on_message(source)
         plan = self.store.rows('SELECT fingerprints FROM api_topic_cleanup_plans')[0]
         data = json.loads(plan['fingerprints'])

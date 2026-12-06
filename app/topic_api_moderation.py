@@ -10,10 +10,10 @@ import time
 from telethon import errors, types, utils
 
 from .behavior import alias_names
-from .group_api_search import api_history, api_message_prefix, api_topic, in_api_topic
+from .group_api_search import HTTP_ROUTE, api_history, api_message_prefix, api_models, api_topic, in_api_topic, message_urls
 from .group_conversation import reply_message_id
 from .privacy import redact_credentials
-from .topic_api_keys import topic_posts_enabled
+from .topic_api_keys import POST_ENDPOINT, POST_KEY, topic_posts_enabled
 
 
 logger = logging.getLogger(__name__)
@@ -26,6 +26,9 @@ CLEANUP = re.compile(
 CLEANUP_AUTHORS = re.compile(
     rf'^{CLEANUP_VERB}\s+(?:(?:также|только|ещ[её]|вс[её])\s+)*'
     r'((?:свои|твои|мои|наши)(?:\s+и\s+(?:свои|твои|мои))?)\s+(?:сообщения|реплики)\b', re.I)
+PUBLICATIONS_ONLY = re.compile(
+    rf'^{CLEANUP_VERB}\b.*\b(?:кроме\s+(?:публикаци\w*\s+)?|не по теме\s+публикаци\w*\s+)'
+    r'(?:api[ -]?ключ\w*|ключ\w*|api\b|апи\b|эндпоинт\w*|модел\w*)', re.I | re.S)
 CONFIRM = re.compile(r'^(?:да\s+)?подтверждаю(?:\s+(?:очистку|удаление))?$')
 CANCEL = re.compile(r'^(?:нет|(?:(?:нет|да но)\s+)?(?:отмена|отмени(?: очистку)?|не удаляй))$')
 REVIEW = re.compile(r'^(?:(?:нет|но|нет но) )?(?:(?:перепроверь|пересмотри)(?: (?:список|предпросмотр))?'
@@ -41,6 +44,9 @@ DELETE_MENTION = re.compile(rf'\b{REMOVE_VERB}\b')
 API_URL = re.compile(r'https?://[^\s]+/(?:v\d+(?=[/?#\s`]|$)|models(?:[/?#]|$))'
                      r'|(?:api\s+(?:url|endpoint)|эндпоинт|base[ _-]?url|базовый\s+url)\s*[:=—]\s*https?://', re.I)
 MODEL_PUBLICATION = re.compile(r'^\s*(?:доступные\s+)?(?:модели|model(?:s)?)\s*(?:\(/models\))?\s*[:—]\s*\S+', re.I | re.M)
+KEY_PUBLICATION = re.compile(r'^\s*(?:ключ|токен|key|token)\s*[:=—]\s*[`"\']?[A-Za-z0-9_.+/=-]{12,}', re.I | re.M)
+UNLABELED_KEY = re.compile(r'(?=[A-Za-z0-9_+=./-]{24,}$)(?=.*[a-zA-Z])(?=.*[0-9])[A-Za-z0-9_+=./-]+')
+API_HOST = re.compile(r'https?://(?:api(?:hub)?[.-]|openrouter\.ai/api/)', re.I)
 MODERATION_REPLY = re.compile(
     r'^(?:предпросмотр очистки|очистку отменила|удалила сообщений|старый предпросмотр|'
     r'критерий принят|что считать [«"]не по теме|не нашла явно лишних сообщений|'
@@ -84,13 +90,21 @@ def has_api_data(text):
     return bool(API_URL.search(text) or MODEL_PUBLICATION.search(text) or redact_credentials(text) != text)
 
 
-def protected(message, names):
+def protected(message, names, *, publications_only=False):
     raw = (message.message or '').strip()
-    text = strip_address(raw, names)
-    response = preview_response(text)
-    if (message.pinned or has_api_data(raw) or CLEANUP.search(text) or MODERATION_REPLY.match(raw)
-            or response == 'review' or (response in {'confirm', 'cancel'} and normalize_response(text) not in {'да', 'нет'})):
+    if message.pinned or has_api_data(raw):
         return True
+    if publications_only and (POST_KEY.search(raw) or KEY_PUBLICATION.search(raw) or POST_ENDPOINT.search(raw)
+                              or UNLABELED_KEY.fullmatch(raw.strip('`"\''))
+                              or HTTP_ROUTE.search(raw) or api_models(raw)
+                              or any(API_HOST.match(url) for url in message_urls(message))):
+        return True
+    if not publications_only:
+        text = strip_address(raw, names)
+        response = preview_response(text)
+        if (CLEANUP.search(text) or MODERATION_REPLY.match(raw) or response == 'review'
+                or (response in {'confirm', 'cancel'} and normalize_response(text) not in {'да', 'нет'})):
+            return True
     for entity in message.entities or ():
         if isinstance(entity, types.MessageEntityTextUrl) and API_URL.search(entity.url):
             return True
@@ -216,31 +230,42 @@ class TopicApiModeration:
                 return self.author_ids(command, sender.id)
         raise ValueError('Повтори исходную команду очистки, чтобы я сохранила отбор по авторам.')
 
-    async def preview(self, event, sender, chat, topic, scope, target_ids, *, review=False):
+    async def preview(self, event, sender, chat, topic, scope, target_ids, *, review=False, publications_only=False):
         await self.admin.require_right(chat, 'delete_messages')
         self.guard(event, sender, topic, scope)
         author_label = ''
         if target_ids is not None:
             author_label = ('Твои и мои сообщения' if len(target_ids) == 2
                             else 'Твои сообщения' if sender.id in target_ids else 'Мои сообщения')
-        reset = self.store.rows('SELECT started FROM dialog_contexts WHERE contact_id=? AND sender_id=0', (event.chat_id,))
-        since = reset[0]['started'] if reset else 0
-        messages = {message.id: message async for message in api_history(self.telegram.client, chat, event.message, since)}
+        if publications_only:
+            history = api_history(self.telegram.client, chat, event.message, 0, limit=None)
+        else:
+            reset = self.store.rows('SELECT started FROM dialog_contexts WHERE contact_id=? AND sender_id=0', (event.chat_id,))
+            history = api_history(self.telegram.client, chat, event.message, reset[0]['started'] if reset else 0)
+        messages = {message.id: message async for message in history}
         names = self.names()
         candidates = [message for message in messages.values()
-                      if (target_ids is None or message.sender_id in target_ids) and not protected(message, names)]
+                      if (target_ids is None or message.sender_id in target_ids)
+                      and not protected(message, names, publications_only=publications_only)]
         if not candidates:
-            result = ('Среди выбранных сообщений ничего лишнего не нашла.' if target_ids is not None
+            result = (f'Просмотрела доступную историю с начала темы ({len(messages)} сообщений). '
+                      'По этим условиям удалять нечего.' if publications_only else
+                      'Среди выбранных сообщений ничего лишнего не нашла.' if target_ids is not None
                       else 'Не нашла явно лишних сообщений в просмотренной истории.')
             await self.telegram.send(event.chat_id, result,
                                      immediate=True, reply_to=event.id)
             return
-        batches = [candidates[i:i + CLASSIFICATION_BATCH] for i in range(0, len(candidates), CLASSIFICATION_BATCH)]
-        # A failed batch aborts the preview. It never results in a partial approval list.
-        async with asyncio.TaskGroup() as group:
-            work = [group.create_task(self.classify(batch, messages, review=review)) for batch in batches]
-        off_topic = set().union(*(task.result() for task in work))
-        chosen = [message for message in candidates if message.id in off_topic][:MAX_DELETE]
+        if publications_only:
+            chosen = candidates
+            more = ''
+        else:
+            # A failed batch aborts the preview. It never results in a partial approval list.
+            async with asyncio.TaskGroup() as group:
+                work = [group.create_task(self.classify(list(batch), messages, review=review))
+                        for batch in utils.chunks(candidates, CLASSIFICATION_BATCH)]
+            off_topic = set().union(*(task.result() for task in work))
+            chosen = [message for message in candidates if message.id in off_topic][:MAX_DELETE]
+            more = '\nПоказываю первую сотню кандидатов.' if len(off_topic) > len(chosen) else ''
         self.guard(event, sender, topic, scope)
         if not chosen:
             result = (f'Среди выбранных сообщений ничего лишнего не нашла. Просмотрено: {len(candidates)}.'
@@ -249,16 +274,19 @@ class TopicApiModeration:
             return
         prefix = api_message_prefix(chat, event.message)
         examples = []
-        for message in chosen[:5]:
+        sample = chosen[:5] if not publications_only or len(chosen) <= 5 else chosen[:3] + chosen[-2:]
+        for message in sample:
             snippet = ' '.join(short_text(message).split())[:85]
             link = f' · [открыть]({prefix}{message.id})' if prefix else ''
             examples.append('• ' + snippet + link)
         example = '\n'.join(examples)
-        more = '\nПоказываю первую сотню кандидатов.' if len(off_topic) > len(chosen) else ''
         scope_line = f'{author_label}\n\n' if author_label else ''
+        coverage = (f'Просмотрела доступную историю с начала темы ({len(messages)} сообщений). '
+                    'Сохраню публикации с данными API, закрепы и вложения без подписи. ' if publications_only else
+                    f'Разобрала {len(candidates)} из {len(messages)} сообщений. '
+                    'Служебные записи и публикации с данными API исключены. ')
         text = (f'**Предпросмотр очистки**\n{scope_line}Предлагаю удалить {len(chosen)} сообщений. '
-                f'Разобрала {len(candidates)} из {len(messages)} сообщений. '
-                f'Служебные записи и публикации с данными API исключены.\n\nПримеры:\n{example}{more}\n\n'
+                f'{coverage}\n\nПримеры:\n{example}{more}\n\n'
                 'Ответь **«Да, удаляй»** в течение 15 минут или **«Перепроверь список»**, если я что-то пропустила.')
         preview_id = await self.telegram.send(event.chat_id, text, immediate=True, reply_to=event.id)
         self.store.execute('DELETE FROM api_topic_cleanup_plans WHERE expires<? OR '
@@ -267,6 +295,7 @@ class TopicApiModeration:
         self.store.execute('INSERT INTO api_topic_cleanup_plans VALUES (?,?,?,?,?,?,?,?)',
                            (event.chat_id, topic, sender.id, scope[2], event.id, preview_id,
                             json.dumps({'version': PLAN_VERSION, 'authors': target_ids,
+                                        'publications_only': publications_only,
                                         'items': {message.id: signature(message) for message in chosen}}),
                             time.time()+PLAN_TTL))
 
@@ -275,21 +304,28 @@ class TopicApiModeration:
         self.guard(event, sender, topic, scope)
         if not self.consume_preview(event, sender, topic, plan):
             return 0
-        fingerprints = {int(mid): value for mid, value in json.loads(plan['fingerprints'])['items'].items()}
-        messages = await self.telegram.client.get_messages(chat, ids=list(fingerprints))
+        data = json.loads(plan['fingerprints'])
+        fingerprints = {int(mid): value for mid, value in data['items'].items()}
         names = self.names()
-        checked = [message.id for message in messages
-                   if in_api_topic(chat, event.message, message, 0)
-                   and message.id < plan['source_id'] and message.id in fingerprints
-                   and not protected(message, names) and signature(message) == fingerprints[message.id]]
-        if not checked:
-            return 0
-        await self.admin.require_right(chat, 'delete_messages')
-        self.guard(event, sender, topic, scope)
-        result = await self.telegram.client.delete_messages(chat, checked, revoke=True)
-        if not result or not all(isinstance(item, types.messages.AffectedMessages) for item in result):
-            raise ValueError('Telegram не подтвердил удаление.')
-        return len(checked)
+        removed = 0
+        for chunk in utils.chunks(fingerprints, MAX_DELETE):
+            batch = list(chunk)
+            messages = await self.telegram.client.get_messages(chat, ids=batch)
+            allowed = set(batch)
+            checked = [message.id for message in messages
+                       if in_api_topic(chat, event.message, message, 0)
+                       and message.id < plan['source_id'] and message.id in allowed
+                       and not protected(message, names, publications_only=data.get('publications_only', False))
+                       and signature(message) == fingerprints[message.id]]
+            if not checked:
+                continue
+            await self.admin.require_right(chat, 'delete_messages')
+            self.guard(event, sender, topic, scope)
+            result = await self.telegram.client.delete_messages(chat, checked, revoke=True)
+            if not result or not all(isinstance(item, types.messages.AffectedMessages) for item in result):
+                raise ValueError(f'Telegram не подтвердил удаление очередной партии. Удалила сообщений: {removed}.')
+            removed += len(checked)
+        return removed
 
     async def handle(self, event, sender):
         topic = api_topic(None, event.message) if event.is_group else 0
@@ -297,7 +333,8 @@ class TopicApiModeration:
                 self.store, event.chat_id, topic):
             return False
         text = strip_address((event.raw_text or '').strip(), self.names())
-        cleanup = bool(CLEANUP.search(text))
+        publications_only = bool(PUBLICATIONS_ONLY.search(text))
+        cleanup = publications_only or bool(CLEANUP.search(text))
         response = preview_response(text)
         if not (cleanup or response):
             return False
@@ -311,7 +348,7 @@ class TopicApiModeration:
                                    (event.chat_id, topic, sender.id, scope[2]))
             plan = rows[0] if rows else None
         reply_to = reply_message_id(event.message)
-        preview_reply = plan is not None and plan['preview_id'] == reply_to
+        preview_reply = not publications_only and plan is not None and plan['preview_id'] == reply_to
         review = response == 'review' and preview_reply
         if preview_reply:
             cleanup = False
@@ -359,12 +396,14 @@ class TopicApiModeration:
                 if not getattr(chat, 'forum', False) or utils.get_peer_id(chat) != event.chat_id:
                     return True
                 if cleanup:
-                    await self.preview(event, sender, chat, topic, scope, self.author_ids(text, sender.id))
+                    await self.preview(event, sender, chat, topic, scope, self.author_ids(text, sender.id),
+                                       publications_only=publications_only)
                 elif review:
                     self.guard(event, sender, topic, scope)
                     if self.consume_preview(event, sender, topic, plan):
                         target_ids = await self.review_authors(event, sender, chat, plan)
-                        await self.preview(event, sender, chat, topic, scope, target_ids, review=True)
+                        await self.preview(event, sender, chat, topic, scope, target_ids, review=True,
+                                           publications_only=json.loads(plan['fingerprints']).get('publications_only', False))
                 elif preview_reply:
                     removed = await self.apply(event, sender, chat, topic, scope, plan)
                     result = f'Удалила сообщений: {removed}.' if removed else 'Подтверждённые сообщения уже недоступны или изменились.'

@@ -198,10 +198,10 @@ def format_api_entries(found, limit):
     return '\n\n'.join(entry.format() for entry in entries[:limit])
 
 
-async def api_history(client, chat, source, since):
+async def api_history(client, chat, source, since, *, limit=HISTORY_LIMIT):
     scope_topic = api_topic(chat, source)
     thread = {'reply_to': scope_topic} if scope_topic > 1 else {}
-    async for message in client.iter_messages(chat, limit=HISTORY_LIMIT, max_id=source.id, **thread):
+    async for message in client.iter_messages(chat, limit=limit, max_id=source.id, **thread):
         if in_api_topic(chat, source, message, since):
             yield message
 
