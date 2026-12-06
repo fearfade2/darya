@@ -1,0 +1,92 @@
+import json
+import unittest
+from unittest.mock import AsyncMock, Mock
+
+from telethon import types
+
+from app.topic_api_keys import SOURCE_FIELD
+from tests import test_group_admin as fixtures
+
+
+class TopicApiModerationTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = fixtures.GroupAdminTests.asyncSetUp
+    asyncTearDown = fixtures.GroupAdminTests.asyncTearDown
+    event = fixtures.GroupAdminTests.event
+    message = fixtures.GroupAdminTests.message
+    entity = fixtures.GroupAdminTests.entity
+    rpc = fixtures.GroupAdminTests.rpc
+
+    def enable(self):
+        self.chat.forum = True
+        self.store.update_settings({'enabled': True, 'group_enabled': True,
+                                    SOURCE_FIELD: {f'{fixtures.CHAT}/42': fixtures.OWNER}})
+        self.tg.send = AsyncMock(side_effect=[70, 71, 72])
+
+    def in_topic(self, message, topic=42, reply=None):
+        message.reply_to = types.MessageReplyHeader(
+            reply_to_msg_id=reply or topic, reply_to_top_id=topic if reply else None, forum_topic=True
+        )
+        return message
+
+    def cleanup_event(self, text='даша очисти все сообщения которые не по теме', **values):
+        event = self.event(text, reply_user=None, **values)
+        self.in_topic(event.message)
+        return event
+
+    async def test_agent_previews_only_off_topic_then_deletes_after_exact_confirmation(self):
+        self.enable()
+        ordinary = self.in_topic(self.message(29, 10, 'Не прост спросить решил'))
+        edited = self.in_topic(self.message(28, 10, 'Шутка про кота'))
+        api = self.in_topic(self.message(27, 10, 'API-ключ: demo-test-key123\nЭндпоинт: https://api.example.net/v1'))
+        nested = self.in_topic(self.message(26, 10, 'Проверь вот этот'), reply=27)
+        other_topic = self.in_topic(self.message(25, 10, 'С праздником!'), topic=43)
+        async def history():
+            for message in (ordinary, edited, api, nested, other_topic):
+                yield message
+        self.client.iter_messages = Mock(return_value=history())
+        self.rt.model.completion.return_value = {'content': '{"off_topic_ids":[29,28]}'}
+        event = self.cleanup_event(id=60)
+        self.tg.api_checks.handle = AsyncMock(side_effect=AssertionError('Cleanup must bypass the API agent'))
+        await self.tg.on_message(event)
+        self.client.delete_messages.assert_not_awaited()
+        self.tg.api_checks.handle.assert_not_awaited()
+        self.assertIn('Предпросмотр очистки', self.tg.send.call_args.args[1])
+        request = json.loads(self.rt.model.completion.call_args.args[0][-1]['content'])
+        self.assertEqual({row['id'] for row in request}, {28, 29})
+
+        updated = self.in_topic(self.message(28, 10, 'Новый API https://api.changed.example.net/v1'))
+        self.client.get_messages.side_effect = lambda chat, **kw: [ordinary, updated] if 'ids' in kw else []
+        self.client.delete_messages.return_value = [types.messages.AffectedMessages(1, 1)]
+        confirmation = self.event('Подтверждаю', id=61)
+        self.in_topic(confirmation.message, reply=70)
+        self.assertTrue(await self.admin.api_moderation.handle(confirmation, await confirmation.get_sender()))
+        self.client.delete_messages.assert_awaited_once_with(self.chat, [29], revoke=True)
+        self.assertIn('Удалила сообщений: 1', self.tg.send.call_args.args[1])
+        self.assertFalse(await self.admin.api_moderation.handle(confirmation, await confirmation.get_sender()))
+
+    async def test_clarification_from_screenshot_previews_and_rejects_another_participant(self):
+        self.enable()
+        command = 'удалять всё, кроме публикаций ключей/эндпоинтов/моделей'
+        other = self.cleanup_event(command, id=60, user=20)
+        self.assertFalse(await self.admin.api_moderation.handle(other, await other.get_sender()))
+        self.rt.model.completion.assert_not_awaited()
+        sender = self.cleanup_event(command, id=61)
+        async def history():
+            yield self.in_topic(self.message(30, 10, 'Привет!'))
+        self.client.iter_messages = Mock(return_value=history())
+        self.rt.model.completion.return_value = {'content': '{"off_topic_ids":[30]}'}
+        self.assertTrue(await self.admin.api_moderation.handle(sender, await sender.get_sender()))
+        self.client.delete_messages.assert_not_awaited()
+        self.assertIn('Привет', self.tg.send.call_args.args[1])
+
+    async def test_failed_classifier_never_creates_a_plan(self):
+        self.enable()
+        async def history():
+            yield self.in_topic(self.message(29, 10, 'Привет!'))
+        self.client.iter_messages = Mock(return_value=history())
+        self.rt.model.completion.side_effect = ValueError('Provider offline')
+        event = self.cleanup_event(id=60)
+        await self.admin.api_moderation.handle(event, await event.get_sender())
+        self.assertEqual(self.store.rows('SELECT preview_id FROM api_topic_cleanup_plans'), [])
+        self.client.delete_messages.assert_not_awaited()
+        self.assertIn('Ничего не удалила', self.tg.send.call_args.args[1])

@@ -25,6 +25,7 @@ from .authority import authorized, authority_text, parse_delegation, DELEGATION_
 from .direct_messages import parse_direct_message, pending_message, continue_message
 from .group_replies import parse_group_reply, reply_target
 from .group_api_search import parse_api_search, search_topic_apis
+from .topic_api_moderation import TopicApiModeration
 from .privacy import redact_credentials
 from .telegram_format import telegram_text
 from .group_join_requests import GroupJoinRequests, JOIN_ACTIONS, parse_join_command
@@ -309,6 +310,7 @@ class GroupAdmin:
         self.join_requests = GroupJoinRequests(self)
         self.warnings = GroupWarnings(self)
         self.deleted_accounts = GroupDeletedAccounts(self)
+        self.api_moderation = TopicApiModeration(self)
 
     def owner_event(self, event, sender):
         return self.controller_event(event, sender) and sender.id == self.store.settings()['owner_id']

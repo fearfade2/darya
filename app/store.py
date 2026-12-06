@@ -237,6 +237,10 @@ class Store:
           generation INTEGER NOT NULL, message_id INTEGER NOT NULL, reply_id INTEGER,
           command TEXT NOT NULL, updated REAL NOT NULL,
           PRIMARY KEY(chat_id,topic_id));
+        CREATE TABLE IF NOT EXISTS api_topic_cleanup_plans (
+          chat_id INTEGER NOT NULL, topic_id INTEGER NOT NULL, actor_id INTEGER NOT NULL,
+          generation INTEGER NOT NULL, source_id INTEGER NOT NULL, preview_id INTEGER NOT NULL,
+          fingerprints TEXT NOT NULL, expires REAL NOT NULL, PRIMARY KEY(chat_id,topic_id,actor_id));
         CREATE TABLE IF NOT EXISTS private_initiatives (
           contact_id INTEGER NOT NULL, generation INTEGER NOT NULL,
           activity_id INTEGER NOT NULL, next_check REAL NOT NULL,

@@ -507,6 +507,8 @@ class Telegram:
                 self.group_voice_pending.setdefault(voice_key, {})[event.id] = asyncio.current_task()
             if event.is_group and self.group_conversation:
                 await self.group_conversation.prepare(event,sender)
+            if event.is_group and self.group_admin and await self.group_admin.api_moderation.handle(event, sender):
+                return
             if await self.api_checks.handle(event, sender):
                 return
             if event.is_group and self.group_admin:
