@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 from telethon import types
 
-from app.telegram_api_checks import TelegramApiChecks, ProbeResult, describe_status, probe_catalog, probe_endpoint, public_addresses
+from app.telegram_api_checks import (
+    TelegramApiChecks, ProbeResult, describe_status, probe_catalog, probe_endpoint, probe_sample, public_addresses,
+)
 from app.group_api_search import api_entries, parse_api_search
 from app.privacy import redact_credentials
 from app.topic_api_keys import SOURCE_FIELD, configure_topic_key, keys_from_topic_posts, published_post_pairs, topic_keys
@@ -66,6 +68,28 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
                 await public_addresses('api.example.net')
             result = await probe_endpoint('https://api.example.net/v1')
             self.assertIn('только публичных', result.text)
+
+    async def test_chat_sample_posts_once_and_masks_a_key_echo_from_provider(self):
+        requests = []
+        key = 'sample-secret-bearer'
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(200, json={'choices': [{'message': {'content': 'Привет! ' + key}}]})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        with patch('app.telegram_api_checks.public_addresses',
+                   return_value=[ipaddress.ip_address('93.184.216.34')]), \
+                patch('app.telegram_api_checks.httpx.AsyncClient', return_value=client) as factory:
+            result = await probe_sample('https://api.example.net/v1', 'demo/model', 'привет', key)
+        request, = requests
+        self.assertEqual(request.method, 'POST')
+        self.assertEqual(request.url.path, '/v1/chat/completions')
+        self.assertEqual(request.headers['host'], 'api.example.net')
+        self.assertEqual(request.headers['authorization'], 'Bearer ' + key)
+        self.assertEqual(json.loads(request.content)['messages'], [{'role': 'user', 'content': 'привет'}])
+        self.assertEqual(result.sample, 'Привет! [скрыт]')
+        factory.assert_called_once_with(trust_env=False, follow_redirects=False)
 
     def test_history_credentials_are_masked_but_base_url_is_kept(self):
         source = ('8932 | 2026-12-05 | я: API-ключ:\n'
@@ -436,6 +460,34 @@ class TelegramApiCheckTests(unittest.IsolatedAsyncioTestCase):
         probe.assert_not_awaited()
         self.assertIn(base, self.tg.send.call_args.args[1])
         self.assertIn('названия не сохранились', self.tg.send.call_args.args[1])
+
+    async def test_private_sample_reuses_latest_catalog_and_requires_a_new_key_after_one_test(self):
+        sender = types.User(20, first_name='Участник')
+        base = 'https://api.example.net/v1'
+        key = 'sk-' + 'samplevalue0123456789'
+
+        def private(id, text):
+            message = types.Message(id, types.PeerUser(20), datetime.now(timezone.utc), text,
+                                    from_id=types.PeerUser(20))
+            return SimpleNamespace(id=id, chat_id=20, message=message, raw_text=text, mentioned=False,
+                                   is_reply=False, is_group=False, is_private=True,
+                                   get_sender=AsyncMock(return_value=sender), get_chat=AsyncMock(return_value=sender))
+
+        self.tg.send = AsyncMock(side_effect=[21, 22, 23])
+        catalog = ProbeResult('Каталог моделей доступен · найдено 2', 200, catalog=True,
+                              model_ids=('demo/first', 'demo/second'), model_count=2)
+        with patch('app.telegram_api_checks.probe_catalog', new=AsyncMock(return_value=catalog)), \
+                patch('app.telegram_api_checks.probe_sample',
+                      new=AsyncMock(return_value=ProbeResult('Модель ответила.', 200, sample='Привет!'))) as sample:
+            await self.tg.on_message(private(11, f'Проверь API {base}\n{key}'))
+            sample.assert_not_awaited()
+            await self.tg.on_message(private(12, 'проверь запросом: привет'))
+            self.assertIn('Привет!', self.tg.send.call_args.args[1])
+            await self.tg.on_message(private(13, 'проверь запросом: привет'))
+        sample.assert_awaited_once_with(base, 'demo/first', 'привет', key)
+        self.assertIn('добавь ключ отдельной строкой', self.tg.send.call_args.args[1])
+        self.assertIn(base, self.tg.send.call_args.args[1])
+        self.assertNotIn(key, repr(self.db.context_history(20)))
 
     async def test_supplied_key_in_api_topic_is_never_stored_or_attached(self):
         self.chat.forum = True

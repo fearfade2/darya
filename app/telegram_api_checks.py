@@ -31,6 +31,7 @@ from .websites import _public_ip
 
 
 CHECK = re.compile(r'^проверь(?:те)?\b', re.I)
+SAMPLE_CHECK = re.compile(r'^проверь(?:те)?[ \t]+(?:тестовым[ \t]+)?запросом\b[ \t]*[:—]?[ \t]*([^\r\n]*)', re.I)
 THESE = re.compile(r'^проверь(?:те)?\s+(?:их|эти|те|все)\b', re.I)
 AND_CHECK = re.compile(r'\bи\s+проверь(?:те)?\b', re.I)
 FIND_ABOVE = re.compile(r'\b(?:выше\s+поищи|поищи\s+выше|найди\s+выше)\b', re.I)
@@ -46,6 +47,8 @@ KEY_TARGET = re.compile(r'\b(?:от|для)\s+([a-z][a-z0-9._-]{1,39})(?![a-z0-9
 MAX_ENDPOINTS = 4
 MAX_ALL_ENDPOINTS = 12
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
+MAX_SAMPLE_BYTES = 32 * 1024
+SAMPLE_KEY_TTL = 300
 MAX_MODEL_IDS = 80
 MODEL_ID = re.compile(r'[\w][\w.:/@+~\-]{0,119}')
 GLOBAL_IPV6 = ipaddress.ip_network('2000::/3')
@@ -66,6 +69,7 @@ class ProbeResult:
     catalog: bool = False
     model_ids: tuple[str, ...] = ()
     model_count: int = 0
+    sample: str = ''
 
     @property
     def verified(self):
@@ -161,28 +165,38 @@ async def probe_catalog(base, key=''):
     return await probe(base + '/models', catalog=True, key=key)
 
 
-async def probe(url, *, catalog=False, key=''):
+async def probe_sample(base, model, prompt, key):
+    payload = {'model': model, 'messages': [{'role': 'user', 'content': prompt}], 'max_tokens': 64, 'stream': False}
+    return await probe(base + '/chat/completions', key=key, payload=payload)
+
+
+async def probe(url, *, catalog=False, key='', payload=None):
     parsed = urlsplit(url)
+    sample = payload is not None
     try:
         if (parsed.scheme != 'https' or not parsed.hostname or parsed.port not in (None, 443)
                 or parsed.username is not None or PRIVATE_PATH.search(unquote(parsed.path))):
             raise ValueError()
-        async with asyncio.timeout(7):
+        async with asyncio.timeout(18 if sample else 7):
             addresses = await public_addresses(parsed.hostname)
             # Connect to the validated IP, preserving the original TLS name and HTTP Host.
             async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
-                for ip in addresses[:2]:
+                for ip in addresses[:1 if sample else 2]:
                     authority = f'[{ip}]' if ip.version == 6 else str(ip)
                     target = parsed._replace(netloc=authority, query='', fragment='').geturl()
                     try:
                         headers = {'Host': parsed.hostname}
-                        if catalog:
+                        if catalog or sample:
                             headers['Accept'] = 'application/json'
                             if key:
                                 headers['Authorization'] = 'Bearer ' + key
-                        async with client.stream('GET' if catalog else 'HEAD', target, headers=headers,
+                        method = 'POST' if sample else 'GET' if catalog else 'HEAD'
+                        async with client.stream(method, target, headers=headers,
+                                                 **({'json': payload} if sample else {}),
                                                  extensions={'sni_hostname': parsed.hostname}) as response:
                             code = response.status_code
+                            if sample and 200 <= code < 300:
+                                return await read_sample(response, key)
                             if catalog and code == 200:
                                 return await read_catalog(response, key=key)
                             return ProbeResult(describe_status(code, catalog=catalog, authenticated=bool(key)), code)
@@ -195,6 +209,23 @@ async def probe(url, *, catalog=False, key=''):
         return ProbeResult('домен не разрешается')
     except (OSError, TimeoutError, httpx.HTTPError):
         return ProbeResult('сервер не ответил вовремя или соединение прервалось')
+
+
+async def read_sample(response, key):
+    raw = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=8192):
+        raw.extend(chunk)
+        if len(raw) > MAX_SAMPLE_BYTES:
+            return ProbeResult('Сервер ответил, но ответ слишком большой для пробного запроса.', response.status_code)
+    try:
+        content = json.loads(raw)['choices'][0]['message']['content']
+    except (ValueError, KeyError, TypeError, IndexError):
+        content = None
+    if not isinstance(content, str) or not content.strip():
+        return ProbeResult('Сервер ответил, но текст модели не получен.', response.status_code)
+    if key:
+        content = content.replace(key, '[скрыт]')
+    return ProbeResult('Модель ответила.', response.status_code, sample=redact_credentials(content).strip()[:500])
 
 
 async def read_catalog(response, *, key=''):
@@ -247,6 +278,7 @@ class TelegramApiChecks:
         self.model = None
         self.slots = asyncio.Semaphore(2)
         self.seen_requests = {}
+        self.sample_keys = {}
 
     def claim_request(self, event):
         now = time.monotonic()
@@ -298,6 +330,48 @@ class TelegramApiChecks:
             store.group_message(event.chat_id, report_id, safe_answer, sender_id=self.telegram.account_id,
                                 sender_name='Дарья', reply_to=event.id, topic_id=api_topic(None, event.message),
                                 outgoing=True)
+
+    def remember_sample_key(self, context, message_id, base, key):
+        now = time.monotonic()
+        self.sample_keys = {scope: item for scope, item in self.sample_keys.items() if item[0] > now}
+        self.sample_keys[context] = (now + SAMPLE_KEY_TTL, message_id, base, key)
+        if len(self.sample_keys) > 64:
+            del self.sample_keys[next(iter(self.sample_keys))]
+
+    async def sample_answer(self, event, context, prompt, extra):
+        if not event.is_private:
+            return 'Пробный запрос с API-ключом могу отправить в личке.'
+        if not prompt or len(prompt) > 160 or redact_credentials(prompt) != prompt or inline_api_keys(prompt):
+            return 'Напиши короткий тестовый текст после команды, например «проверь запросом: привет».'
+        if any(isinstance(entity, types.MessageEntityBlockquote) for entity in event.message.entities or ()):
+            return 'Напиши пробный запрос своим сообщением без цитаты.'
+        keys = inline_api_keys(extra)
+        asked_base = inline_check_base(extra) if URL.search(extra) else ''
+        if len(keys) > 1 or (URL.search(extra) and not asked_base):
+            return 'Укажи один HTTPS-адрес API с /v1 и один ключ.'
+        recent = self.recent_catalogs(context)
+        choices = [(target.catalog_base, result.model_ids[0]) for target, result in recent.catalogs
+                   if result.model_ids and (not asked_base or target.catalog_base == asked_base)] if recent else []
+        if len(choices) > 1:
+            return 'В прошлой проверке было несколько сервисов. Добавь нужный адрес API отдельной строкой.'
+        if not choices:
+            return 'Сначала проверь каталог нужного API, чтобы я могла выбрать модель для запроса.'
+        base, model = choices[0]
+        stored = self.sample_keys.pop(context, None)
+        key = keys[0] if keys else ''
+        if not key and stored and stored[0] > time.monotonic() and stored[1:3] == (recent.request_id, base):
+            key = stored[3]
+        if not key:
+            return (f'Помню адрес `{base}` и модель `{model}`. '
+                    'Для пробного запроса добавь ключ отдельной строкой к команде «проверь запросом: привет».')
+        if key in prompt:
+            return 'Убери ключ из тестового текста и укажи его отдельной строкой.'
+        result = await probe_sample(base, model, prompt, key)
+        answer = f'**Пробный запрос**\nМодель `{model}`\n{result.text}'
+        if result.sample:
+            output = URL.sub('[ссылка]', result.sample).replace('`', 'ˋ').replace('[', '［').replace(']', '］')
+            answer += f'\n\n**Ответ**\n{output}'
+        return answer
 
     async def earlier_private_report(self, event, scope, reply=None):
         if not event.is_private:
@@ -460,6 +534,7 @@ class TelegramApiChecks:
         prefix = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
         address = re.match(r'^\s*(?:' + prefix + r')[,\s:]+', text, re.I) if prefix else None
         command = text[address.end():] if address else text.lstrip()
+        sample_request = SAMPLE_CHECK.match(command)
         request_keys = inline_api_keys(command) if CHECK.match(command) else ()
         catalog_question = bool(CATALOG_FOLLOW_UP.fullmatch(command))
         source_access = event.is_group and topic_posts_enabled(tg.store, event.chat_id, api_topic(None, source) or 1)
@@ -485,7 +560,7 @@ class TelegramApiChecks:
                 or tg.store.dialog_blocked(event.chat_id) or tg.store.dialog_blocked(sender.id)):
             return False
         has_target = bool(API.search(command) or THESE.match(command) or message_urls(source))
-        if not (agent_candidate or has_target or replying or key_request or catalog_question):
+        if not (agent_candidate or has_target or replying or key_request or catalog_question or sample_request):
             return False
         direct = ((address and not text.lstrip().startswith('@') and settings['group_names_enabled'])
                   or (event.mentioned and settings['group_mentions_enabled']))
@@ -493,6 +568,21 @@ class TelegramApiChecks:
         if (event.is_group and not direct and not
                 (reply and reply.sender_id == tg.account_id and settings['group_replies_enabled'])):
             return False
+        if sample_request:
+            if event.is_private and sender.id == event.chat_id:
+                tg.store.upsert_contact(sender.id, sender.first_name or 'Собеседник', sender.username or '')
+            if not tg.store.contact(event.chat_id)['enabled'] or not self.claim_request(event):
+                return True
+            scope = tg.store.dialog_scope(event.chat_id, 0)
+            context = (scope, sender.id, api_topic(None, source))
+            async with self.slots:
+                answer = await self.sample_answer(event, context, sample_request[1].strip(), command[sample_request.end():])
+                active = tg.store.settings()
+                if (tg.store.scope_active(scope) and active['enabled'] and not tg.store.dialog_blocked(event.chat_id)
+                        and (not event.is_group or active['group_enabled'])):
+                    report_id = await tg.send(event.chat_id, answer, immediate=True, reply_to=event.id)
+                    self.save_exchange(event, sender, scope, answer, report_id)
+            return True
         if catalog_question:
             scope = tg.store.dialog_scope(event.chat_id, 0)
             context = (scope, sender.id, api_topic(None, source))
@@ -549,6 +639,9 @@ class TelegramApiChecks:
                         and (not event.is_group or settings['group_enabled'])):
                     report_id = await tg.send(event.chat_id, answer[:3800], immediate=True, reply_to=event.id)
                     self.remember_catalogs(context, event.id, catalogs, report_id)
+                    if event.is_private and any(target.catalog_base == base and result.model_ids
+                                                for target, result in catalogs):
+                        self.remember_sample_key(context, event.id, base, request_keys[0])
                     self.save_exchange(event, sender, scope, answer[:3800], report_id)
                 return True
             if agent_mode:
