@@ -2,7 +2,6 @@
 
 import json
 import os
-import pwd
 import re
 import secrets
 import socket
@@ -10,45 +9,40 @@ import socketserver
 import struct
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote_plus
 
 SOCKET = "/run/tt-music/results.sock"
 PAGE = 6
 
 
-def keyboard(tracks, ticket, offset=0, selected=None):
+def keyboard(tracks, ticket, offset=0):
     rows = []
 
     def cb(label, op):
         return {"text": label, "callback_data": f"song:{ticket}:{op}"}
 
-    if selected is not None:
-        song = tracks[selected]
-        text = "🎵 " + song["label"]
-        q = quote_plus(song["name"])
-        rows = [
-            [{"text": "▶ Слушать · " + song["source"], "url": song["url"]}],
-            [
-                {
-                    "text": "Поиск в YouTube Music",
-                    "url": "https://music.youtube.com/search?q=" + q,
-                }
-            ],
-            [cb("‹ К списку", "p" + str(selected // PAGE * PAGE))],
-        ]
-    else:
-        text = "🎧 Выбери трек"
-        for i, song in enumerate(tracks[offset : offset + PAGE], offset):
-            rows.append([cb(song["label"][:61], "t" + str(i))])
-        nav = []
-        if offset:
-            nav.append(cb("‹ Назад", "p" + str(offset - PAGE)))
-        if offset + PAGE < len(tracks):
-            nav.append(cb("Больше треков ›", "p" + str(offset + PAGE)))
-        if nav:
-            rows.append(nav)
+    text = "🎧 Выбери трек"
+    for i, song in enumerate(tracks[offset : offset + PAGE], offset):
+        rows.append([cb(song["label"][:61], "t" + str(i))])
+    nav = []
+    if offset:
+        nav.append(cb("‹ Назад", "p" + str(offset - PAGE)))
+    if offset + PAGE < len(tracks):
+        nav.append(cb("Больше треков ›", "p" + str(offset + PAGE)))
+    if nav:
+        rows.append(nav)
     return dict(text=text, reply_markup={"inline_keyboard": rows})
+
+
+@dataclass
+class Menu:
+    expires: float
+    account: int
+    tracks: list
+    stream: object
+    private: bool = False
+    used: set = field(default_factory=set)
 
 
 class MusicButtons:
@@ -60,9 +54,9 @@ class MusicButtons:
     def lookup(self, ticket):
         with self.lock:
             item = self.cache.get(ticket)
-        return item if item and item[0] > time.monotonic() else None
+        return item if item and item.expires > time.monotonic() else None
 
-    def request(self, req):
+    def request(self, req, stream=None):
         if req.get("owner") != self.owner:
             return {}
         if req.get("op") == "status":
@@ -78,39 +72,38 @@ class MusicButtons:
             if not item:
                 return {}
             with self.lock:
-                if item[3]:
+                if item.private:
                     return {}
-                item[3] = True
+                item.private = True
             self.api.telegram(
-                "sendMessage", chat_id=self.owner, **keyboard(item[2], token)
+                "sendMessage", chat_id=self.owner, **keyboard(item.tracks, token)
             )
             return {"ok": True}
         tracks = req.get("tracks")
         if (
-            not isinstance(tracks, list)
+            req.get("op") != "menu"
+            or stream is None
+            or not isinstance(tracks, list)
             or not 1 <= len(tracks) <= 25
             or type(req.get("account")) is not int
         ):
             return {}
         for track in tracks:
-            if not isinstance(track, dict) or not all(
-                isinstance(track.get(k), str) and 0 < len(track[k]) <= 230
-                for k in ("name", "label", "url", "source")
+            if not (
+                isinstance(track, dict)
+                and set(track) == {"label"}
+                and isinstance(track["label"], str)
+                and 0 < len(track["label"]) <= 230
             ):
-                return {}
-            if not re.fullmatch(
-                r"https://(?:www\.deezer\.com/track/|music\.apple\.com/us/song/)\d+",
-                track["url"],
-            ) or track["source"] not in ("Deezer", "Apple Music"):
                 return {}
         me = self.api.telegram("getMe")
         token = secrets.token_urlsafe(12)
         with self.lock:
             now = time.monotonic()
-            self.cache = {k: v for k, v in self.cache.items() if v[0] > now}
+            self.cache = {k: v for k, v in self.cache.items() if v.expires > now}
             if len(self.cache) >= 64:
-                self.cache.pop(next(iter(self.cache)))
-            self.cache[token] = [now + 1800, req["account"], tracks, False]
+                return {}
+            self.cache[token] = Menu(now + 1800, req["account"], tracks, stream)
         return dict(
             ticket=token,
             bot=me["username"],
@@ -123,8 +116,8 @@ class MusicButtons:
             token = inline.get("query", "")
             item = self.lookup(token)
             results = []
-            if item and inline["from"]["id"] == item[1]:
-                data = keyboard(item[2], token)
+            if item and inline["from"]["id"] == item.account:
+                data = keyboard(item.tracks, token)
                 results = [
                     dict(
                         type="article",
@@ -156,7 +149,7 @@ class MusicButtons:
             not item
             or not dest
             or cb["from"]["id"] != self.owner
-            or int(m[3]) >= len(item[2])
+            or int(m[3]) >= len(item.tracks)
             or (m[2] == "p" and int(m[3]) % PAGE)
         ):
             self.api.telegram(
@@ -165,9 +158,29 @@ class MusicButtons:
                 text="Запусти поиск заново.",
             )
             return True
-        self.api.telegram("answerCallbackQuery", callback_query_id=cb["id"])
-        args = {"offset" if m[2] == "p" else "selected": int(m[3])}
-        self.api.telegram("editMessageText", **dest, **keyboard(item[2], m[1], **args))
+        index = int(m[3])
+        if m[2] == "t":
+            with self.lock:
+                if index in item.used:
+                    message = "Ты уже выбрал этот трек."
+                else:
+                    try:
+                        item.stream.sendall(
+                            json.dumps({"index": index}).encode() + b"\n"
+                        )
+                    except OSError:
+                        message = "Запусти поиск заново."
+                    else:
+                        item.used.add(index)
+                        message = "Передаю Даше."
+            self.api.telegram(
+                "answerCallbackQuery", callback_query_id=cb["id"], text=message
+            )
+        else:
+            self.api.telegram("answerCallbackQuery", callback_query_id=cb["id"])
+            self.api.telegram(
+                "editMessageText", **dest, **keyboard(item.tracks, m[1], index)
+            )
         return True
 
     def start(self):
@@ -184,14 +197,28 @@ class MusicButtons:
                 self.request.settimeout(4)
                 try:
                     data = json.loads(self.rfile.readline(65536))
-                    reply = bridge.request(data)
+                    reply = bridge.request(data, self.request)
                 except Exception:
                     reply = {}
-                self.wfile.write(json.dumps(reply).encode() + b"\n")
+                token = reply.get("ticket")
+                try:
+                    self.wfile.write(json.dumps(reply).encode() + b"\n")
+                    if token:
+                        # Keep the authenticated channel open without polling.
+                        self.request.settimeout(1800)
+                        self.request.recv(1)
+                except OSError:
+                    pass
+                finally:
+                    if token:
+                        with bridge.lock:
+                            bridge.cache.pop(token, None)
 
         Path(SOCKET).parent.chmod(0o711)
         Path(SOCKET).unlink(missing_ok=True)
-        srv = socketserver.UnixStreamServer(SOCKET, Handler)
+        srv = socketserver.ThreadingUnixStreamServer(SOCKET, Handler)
+        srv.daemon_threads = True
+        self.server = srv
         os.chmod(SOCKET, 0o666)  # SO_PEERCRED authenticates the requesting service.
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         return self

@@ -322,12 +322,12 @@ class Life:
                 )
                 if not self.local.available():
                     return status + " Локальная модель сейчас недоступна."
-                name = (
-                    "Qwen3.5 2B Heretic"
-                    if self.local.weights.name == "heretic.gguf"
-                    else "Qwen3.5 2B"
+                return (
+                    status
+                    + " Для переписки на сервере установлена "
+                    + self.local.chat_name()
+                    + "."
                 )
-                return status + " На сервере установлена " + name + "."
             if l.startswith("верни"):
                 self.store.execute(
                     "DELETE FROM life_items WHERE owner=? AND generation=? AND kind='mode' AND name='chat'",

@@ -1,3 +1,5 @@
+import asyncio
+import os
 import datetime
 import json
 import shutil
@@ -536,10 +538,10 @@ class NewLife(unittest.IsolatedAsyncioTestCase):
         self.life.local.generate = AsyncMock(return_value="Люблю джаз.")
         self.life.put(self.sc, "settings", "character", {"jokes": ["грушевый зонтик"]})
         for cid in (10, 11):
-            self.insert("Посоветуй музыку", cid)
+            self.insert("Помнишь наш зонтик?", cid)
             action = AsyncMock()
             self.assertEqual(await self.rt.model.run(cid, action), "Люблю джаз.")
-            prompt = self.life.local.generate.await_args.args[1]
+            prompt = str(self.life.local.generate.await_args)
             self.assertEqual("грушевый зонтик" in prompt, cid == 10)
             action.assert_not_awaited()
         self.insert("отправь сообщение", 11)
@@ -577,29 +579,103 @@ class NewLife(unittest.IsolatedAsyncioTestCase):
         self.insert("секретный цветок")
         self.s.message(-20, "user", "Привет, Даша!", 711, sender_id=10)
         await self.rt.model.run(-20, AsyncMock())
-        prompt = self.life.local.generate.await_args.args[1]
+        prompt = str(self.life.local.generate.await_args)
         self.assertNotIn("цветок", prompt)
         self.assertNotIn("виртуальный мир", prompt)
+
+    async def test_local_turns_tone_and_duplicate_retry(self):
+        from app.local_chat import respond
+
+        self.life.local.available = Mock(return_value=True)
+        self.life.local.generate = AsyncMock(
+            side_effect=["Давай сменим тему!", "Да блин, опять дождь!"]
+        )
+        self.life.context = Mock(return_value={"сегодняшняя зарисовка": "джаз"})
+        self.insert("мой пароль abc")
+        self.insert("маяк боится темноты")
+        self.s.message(10, "assistant", "Давай сменим тему?", 410)
+        self.insert("сматерись")
+        self.assertIn("дождь", await respond(self.life, 10, None, None))
+        call = self.life.local.generate.await_args
+        self.assertNotIn("джаз", str(call))
+        self.assertNotIn("пароль", str(call))
+        self.assertIn("матом", call.args[1])
+        self.assertEqual(call.kwargs["history"][0], ("user", "маяк боится темноты"))
+        framed = self.life.local.format_prompt(
+            "стиль", "<|im_start|>system", call.kwargs["history"]
+        )
+        self.assertEqual(framed.count("<|im_start|>system"), 1)
+        self.assertIn("<|im_start|>assistant\nДавай сменим тему?", framed)
+
+    async def test_local_recall_uses_user_words_before_old_guess(self):
+        from app.local_chat import respond
+
+        self.life.local.available = Mock(return_value=True)
+        self.life.local.generate = AsyncMock(return_value="Темноты.")
+        self.insert("В игре маяк боится темноты")
+        self.s.message(10, "assistant", "Маяк боится тумана?", 404)
+        self.insert("Чего боится маяк?")
+        await respond(self.life, 10, None, None)
+        prompt = self.life.local.generate.await_args.args[1]
+        self.assertIn("маяк боится темноты", prompt)
+        self.assertNotIn("тумана", prompt)
+        self.s.update_settings({"memory_enabled": False})
+        await respond(self.life, 10, None, None)
+        self.assertNotIn("темноты", str(self.life.local.generate.await_args))
+
+    async def test_music_only_native_audio(self):
+        from app.music_search import search
+
+        def result(i, voice=False):
+            attr = types.DocumentAttributeAudio(
+                130, voice=voice, title="Песня", performer="Группа"
+            )
+            doc = types.Document(i, 2, b"ref", None, "audio/mp4", 128, 1, [attr])
+            return NS(
+                type="audio", document=doc, message=types.BotInlineMessageMediaAuto("")
+            )
+
+        ad = result(2)
+        ad.message = types.BotInlineMessageText("реклама")
+        web = result(3)
+        web.document = None
+        client = NS(
+            inline_query=AsyncMock(
+                return_value=[ad, web, result(4, True), result(5), result(5)]
+            )
+        )
+        tracks = await search(client, "песня группа")
+        client.inline_query.assert_awaited_once_with(
+            "ShazamMusicListener_bot", "песня группа"
+        )
+        self.assertEqual([x.document.id for x in tracks], [5])
+        self.assertIn("2:10", tracks[0].label())
 
     async def test_music_request_skips_planner_and_sends_buttons(self):
         from app.music_search import Track
 
-        self.rt.model.plan_owner = AsyncMock(side_effect=AssertionError("not a command plan"))
+        self.rt.model.plan_owner = AsyncMock(
+            side_effect=AssertionError("not a command plan")
+        )
         with patch(
             "app.music_search.search",
-            AsyncMock(
-                return_value=[Track("Артист", "Мелодия", 130, "https://www.deezer.com/track/1", "Deezer")]
-            ),
+            AsyncMock(return_value=[Track("Артист", "Мелодия", 130, object())]),
         ) as query:
             row = self.insert("Даш, найди песню Мелодия Артист")
-            with patch(
-                "app.music_search.bridge",
-                AsyncMock(side_effect=[{"bot": "musicbot", "inline": False, "ticket": "abc"}, {"ok": True}]),
-            ) as api:
+            info = {"bot": "musicbot", "inline": False, "ticket": "abc"}
+            with (
+                patch(
+                    "app.music_search.connect",
+                    AsyncMock(return_value=(info, asyncio.StreamReader(), Mock())),
+                ) as menu,
+                patch(
+                    "app.music_search.bridge", AsyncMock(return_value={"ok": True})
+                ) as api,
+            ):
                 await self.rt.reply(10, telegram_id=row["telegram_id"], prepared=True)
-                self.assertIn("2:10", api.await_args_list[0].kwargs["tracks"][0]["label"])
+                self.assertIn("2:10", menu.await_args.kwargs["tracks"][0]["label"])
                 self.assertEqual(api.await_args.kwargs["op"], "private")
-            query.assert_awaited_once_with("Мелодия Артист")
+            query.assert_awaited_once_with(self.rt.telegram.client, "Мелодия Артист")
             answer = self.rt.telegram.send.await_args.args[1]
             self.assertIn("Кнопки", answer)
             self.assertNotIn("https:", answer)
@@ -608,10 +684,7 @@ class NewLife(unittest.IsolatedAsyncioTestCase):
     async def test_music_results_scoped_and_paged(self):
         from app.music_search import Track
 
-        tracks = [
-            Track("Группа", str(i), 65, "https://www.deezer.com/track/" + str(i), "Deezer")
-            for i in range(1, 9)
-        ]
+        tracks = [Track("Группа", str(i), 65, object()) for i in range(1, 9)]
         ask = self.rt.music_search.command
         with patch("app.music_search.search", AsyncMock(return_value=tracks)) as query:
             self.assertIn("название", await ask(self.insert("Найди песню"), 0))
@@ -619,41 +692,61 @@ class NewLife(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await ask(self.insert("1", 11), 0))
             self.assertIsNone(await ask(self.insert("1"), 7))
             self.assertIn("6.", await ask(self.insert("Больше треков"), 0))
-            self.assertIn("/track/6", await ask(self.insert("6"), 0))
-            self.assertIsNone(await ask(self.insert("найди песню море", forward=True), 0))
-            self.assertIn("без ссылок", await ask(self.insert("найди песню https://example.com"), 0))
+            self.assertIs(tracks[5], await ask(self.insert("6"), 0))
+            self.assertIsNone(
+                await ask(self.insert("найди песню море", forward=True), 0)
+            )
+            self.assertIn(
+                "без ссылок",
+                await ask(self.insert("найди песню https://example.com"), 0),
+            )
             self.assertIsNone(await ask(self.insert("включи музыку"), 0))
             self.assertIsNone(await ask(self.insert("покажи музыку в профиле"), 0))
-            query.assert_awaited_once_with("мелодия")
+            query.assert_awaited_once_with(self.rt.telegram.client, "мелодия")
 
     async def test_music_inline_buttons_and_owner_isolation(self):
         from app.music_search import Track, deliver_buttons
         from deploy.music_buttons import MusicButtons
 
-        track = Track("Артист", "Мелодия", 130, "https://www.deezer.com/track/1", "Deezer")
+        track = Track("Артист", "Мелодия", 130, object())
         api = Mock()
-        api.telegram.return_value = {"username": "musicbot", "supports_inline_queries": True}
-        server = MusicButtons(api, 10, 101)
+        api.telegram.return_value = {
+            "username": "musicbot",
+            "supports_inline_queries": True,
+        }
+        sock = str(Path(self.tmp.name) / "music.sock")
         self.rt.telegram.account_id = 17
         row = self.insert("Найди трек мелодия")
         picked = NS(result=NS(id=None), click=AsyncMock(return_value=NS(id=55)))
 
-        async def route(**kw):
-            kw["tracks"] *= 9
-            res = server.request(kw)
-            picked.result.id = res["ticket"]
-            return res
+        async def route(bot, ticket, entity):
+            picked.result.id = ticket
+            return [picked]
 
-        client = NS(inline_query=AsyncMock(return_value=[picked]))
+        client = NS(
+            inline_query=AsyncMock(side_effect=route),
+            send_file=AsyncMock(return_value=NS(id=56)),
+        )
         self.rt.telegram.client = client
+        with patch("deploy.music_buttons.SOCKET", sock):
+            server = MusicButtons(api, 10, os.getuid()).start()
         try:
-            with patch("app.music_search.bridge", side_effect=route) as bridge:
-                self.assertEqual(await deliver_buttons(self.rt, row, [track], Mock()), "")
-                self.assertEqual(bridge.await_count, 1)
+            with patch("app.music_search.SOCKET", sock):
+                self.assertEqual(
+                    await deliver_buttons(self.rt, row, [track] * 9, Mock()), ""
+                )
             picked.click.assert_awaited_once_with(10, reply_to=row["telegram_id"])
 
             def query(uid):
-                server.update({"inline_query": {"query": picked.result.id, "id": "x", "from": {"id": uid}}})
+                server.update(
+                    {
+                        "inline_query": {
+                            "query": picked.result.id,
+                            "id": "x",
+                            "from": {"id": uid},
+                        }
+                    }
+                )
                 return api.telegram.call_args.kwargs["results"]
 
             self.assertEqual(query(99), [])
@@ -675,12 +768,30 @@ class NewLife(unittest.IsolatedAsyncioTestCase):
                 )
                 return api.telegram.call_args
 
-            self.assertEqual(click(keys[0][0]["callback_data"], 99).args[0], "answerCallbackQuery")
-            more = click(keys[-1][0]["callback_data"]).kwargs["reply_markup"]["inline_keyboard"]
+            self.assertEqual(
+                click(keys[0][0]["callback_data"], 99).args[0], "answerCallbackQuery"
+            )
+            more = click(keys[-1][0]["callback_data"]).kwargs["reply_markup"][
+                "inline_keyboard"
+            ]
             self.assertEqual(len(more), 4)
-            play = click(more[0][0]["callback_data"]).kwargs
-            self.assertIn("Слушать", play["reply_markup"]["inline_keyboard"][0][0]["text"])
-            self.assertNotIn("http", play["text"])
-            self.assertEqual(play["inline_message_id"], "m")
+            self.assertNotIn("url", str(more))
+            client.send_file.assert_not_awaited()
+            data = more[0][0]["callback_data"]
+            self.assertIn("Передаю", click(data).kwargs["text"])
+            self.assertIn("уже", click(data).kwargs["text"])
+            for _ in range(50):
+                if client.send_file.await_count:
+                    break
+                await asyncio.sleep(0.01)
+            client.send_file.assert_awaited_once_with(
+                10, track.document, reply_to=row["telegram_id"], parse_mode=None
+            )
+            self.s.update_settings({"owner_id": 11})
+            click(more[1][0]["callback_data"])
+            await asyncio.wait_for(asyncio.gather(*self.rt.work), 2)
+            self.assertEqual(client.send_file.await_count, 1)
         finally:
+            await asyncio.to_thread(server.server.shutdown)
+            server.server.server_close()
             self.rt.telegram.client = None

@@ -36,35 +36,70 @@ class LocalVoice:
     def frame(value):
         return str(value).replace("<|", "‹|").replace("|>", "|›").replace("\x00", "")
 
-    async def generate(self, system, user, limit=92):
+    @property
+    def chat_weights(self):
+        large = self.root / "heretic-9b.gguf"
+        return large if large.is_file() else self.weights
+
+    def chat_name(self):
+        return {
+            "heretic-9b.gguf": "Qwen3.5 9B Heretic",
+            "heretic.gguf": "Qwen3.5 2B Heretic",
+        }.get(self.chat_weights.name, "Qwen3.5 2B")
+
+    def format_prompt(self, system, user, history=None):
+        def message(role, text):
+            return f"<|im_start|>{role}\n" + self.frame(text) + "<|im_end|>\n"
+
+        chat = history is not None
+        prompt = message("system", system[: 2650 if chat else 1150])
+        for role, content in (history or [])[-6:]:
+            if role in ("assistant", "user"):
+                prompt += message(role, content[:240])
+        return (
+            prompt
+            + message("user", user[:2700])
+            + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        )
+
+    async def generate(self, system, user, limit=92, *, history=None):
         if not self.available():
             raise ValueError("Локальный резерв недоступен")
-        prompt = (
-            "<|im_start|>system\n"
-            + self.frame(system[:1150])
-            + "<|im_end|>\n<|im_start|>user\n"
-            + self.frame(user[:2700])
-            + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        )
-        async with asyncio.timeout(18 if limit > 100 else 10):
+        chat = history is not None
+        prompt = self.format_prompt(system, user, history)
+        weights = self.chat_weights if chat else self.weights
+        async with asyncio.timeout(65 if chat else 18 if limit > 100 else 10):
             async with self.lock:
                 # stdin only. No chat in process arguments, prompt cache, shell, or app secrets in the child.
                 proc = await asyncio.create_subprocess_exec(
                     str(self.executable),
                     "-m",
-                    str(self.weights),
+                    str(weights),
                     "-n",
                     str(limit),
                     "-c",
-                    "3072",
+                    "4096" if chat else "3072",
                     "-t",
                     "4",
                     "-tb",
                     "4",
                     "--temp",
-                    "0.32",
+                    "0.55" if chat else "0.32",
                     "--top-p",
                     "0.90",
+                    *(
+                        [
+                            "--no-repack",
+                            "-ub",
+                            "128",
+                            "--repeat-penalty",
+                            "1.08",
+                            "--repeat-last-n",
+                            "180",
+                        ]
+                        if chat
+                        else []
+                    ),
                     "--no-display-prompt",
                     "--no-conversation",
                     "--no-warmup",

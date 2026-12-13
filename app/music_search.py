@@ -1,17 +1,17 @@
-"""Public music metadata. Only explicit search terms leave this process."""
+"""Telegram audio search. Only explicit search terms leave this process."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from dataclasses import dataclass
-from urllib.parse import quote_plus
 
-import httpx
+from telethon import errors, types
 
-from .privacy import has_location, redact_credentials
 from .notebook import SECRET
+from .privacy import has_location, redact_credentials
 
 LOOKUP = re.compile(
     r"(?:(?:найди|поищи|отыщи|скинь|пришли|покажи|включи)(?: мне)? (?:песню|трек|музыку|песенку|композицию|песни|треки)"
@@ -35,99 +35,51 @@ class Track:
     artist: str
     title: str
     seconds: int
-    url: str
-    source: str
+    document: types.Document
 
     def label(self):
         return f"{self.artist} — {self.title} · {self.seconds // 60}:{self.seconds % 60:02d}"
 
-    def detail(self):
-        q = quote_plus(f"{self.artist} {self.title}")
-        return f"🎵 {self.label()}\n{self.source} → {self.url}\nYouTube Music → https://music.youtube.com/search?q={q}"
 
-
-def parse(payload, apple=False):
+async def search(client, query):
+    """Only reuse actual Telegram audio. Never follow web results or click provider actions."""
+    async with asyncio.timeout(12):
+        results = await client.inline_query("ShazamMusicListener_bot", query)
     tracks = []
-    for r in payload.get("results" if apple else "data", []):
-        try:
-            if apple:
-                artist, title, number, seconds = (
-                    r["artistName"],
-                    r["trackName"],
-                    int(r["trackId"]),
-                    int(r["trackTimeMillis"]) // 1000,
-                )
-                url, source = f"https://music.apple.com/us/song/{number}", "Apple Music"
-            else:
-                artist, title, number, seconds = (
-                    r["artist"]["name"],
-                    r["title"],
-                    int(r["id"]),
-                    int(r["duration"]),
-                )
-                url, source = f"https://www.deezer.com/track/{number}", "Deezer"
-            artist, title = clean(artist), clean(title)
-            if (
-                artist
-                and title
-                and number > 0
-                and seconds > 0
-                and not re.search(r"https?://|t\.me/|@\w+", artist + title, re.I)
-            ):
-                tracks.append(Track(artist, title, seconds, url, source))
-        except (ValueError, TypeError, KeyError):
+    seen = set()
+    for item in results:
+        if item.type != "audio" or not isinstance(
+            item.message, types.BotInlineMessageMediaAuto
+        ):
             continue
+        doc = item.document
+        if (
+            not isinstance(doc, types.Document)
+            or doc.id in seen
+            or not doc.mime_type.startswith("audio/")
+        ):
+            continue
+        attr = next(
+            (a for a in doc.attributes if isinstance(a, types.DocumentAttributeAudio)),
+            None,
+        )
+        if not attr or attr.voice or attr.duration <= 0:
+            continue
+        artist, title = clean(attr.performer), clean(attr.title or item.title)
+        if not title or re.search(r"https?://|t\.me/|@\w+", artist + title, re.I):
+            continue
+        seen.add(doc.id)
+        tracks.append(
+            Track(artist or "Без исполнителя", title, int(attr.duration), doc)
+        )
+        if len(tracks) == 25:
+            break
     return tracks
 
 
-async def search(query):
-    async with httpx.AsyncClient(timeout=5, follow_redirects=False) as client:
-        for apple in (False, True):
-            try:
-                url = (
-                    "https://itunes.apple.com/search"
-                    if apple
-                    else "https://api.deezer.com/search"
-                )
-                params = (
-                    {"term": query, "entity": "song", "limit": 25, "country": "us"}
-                    if apple
-                    else {"q": query, "limit": 25}
-                )
-                async with asyncio.timeout(6):
-                    r = await client.get(url, params=params)
-                    r.raise_for_status()
-                    payload = r.json()
-                    if not isinstance(payload, dict) or "error" in payload:
-                        continue
-                    tracks = parse(payload, apple)
-            except (TimeoutError, httpx.HTTPError, ValueError, TypeError):
-                continue
-            terms = set(words(query))
-
-            def score(track):
-                found = set(words(track.artist + " " + track.title))
-                return (
-                    terms <= found,
-                    len(terms & found),
-                    terms == set(words(track.title)),
-                )
-
-            seen = set()
-            result = []
-            for track in sorted(tracks, key=score, reverse=True):
-                key = tuple(words(track.artist + " " + track.title))
-                if key in seen or not score(track)[1]:
-                    continue
-                seen.add(key)
-                result.append(track)
-            if result:
-                return result
-    return []
-
-
 class MusicSearch:
-    def __init__(self):
+    def __init__(self, telegram):
+        self.telegram = telegram
         self.sessions = {}
         self.slots = asyncio.Semaphore(2)
 
@@ -165,7 +117,7 @@ class MusicSearch:
                 if text.casefold() in ("включи музыку", "включи пластинку"):
                     return
                 self.sessions[key] = (now + 90, None, 0)
-                return "Напиши название песни или исполнителя. Поищу в Deezer и Apple Music. Для отмены — «отмена»."
+                return "Напиши название песни или исполнителя. Поищу через @ShazamMusicListener_bot. Для отмены — «отмена»."
         elif session:
             _, tracks, start = session
             if text.casefold() in ("отмена", "отмени поиск", "останови поиск"):
@@ -192,7 +144,7 @@ class MusicSearch:
                 index = int(choice[1]) - 1
                 if not 0 <= index < len(tracks):
                     return f"Выбери номер от 1 до {len(tracks)}."
-                return tracks[index].detail()
+                return tracks[index]
             else:
                 self.sessions.pop(key, None)
                 return
@@ -200,27 +152,32 @@ class MusicSearch:
             return
         self.sessions.pop(key, None)
         query = " ".join(query.strip(' «»"').split())
+        cities = self.telegram.store.location_cities(row["contact_id"])
         if (
             not words(query)
             or len(query) > 120
-            or has_location(query)
+            or has_location(query, cities)
             or SECRET.search(query)
             or redact_credentials(query) != query
             or re.search(r"@|://|\d{7,}", query)
         ):
             return "Для поиска пришли только название или исполнителя, без ссылок и личных данных."
         async with self.slots:
-            tracks = await search(query)
+            try:
+                tracks = await search(self.telegram.client, query)
+            except (TimeoutError, OSError, ValueError, errors.RPCError):
+                return "Музыкальный бот сейчас недоступен. Попробуй чуть позже."
+        tracks = [t for t in tracks if not has_location(t.label(), cities)]
         if not tracks:
-            return "Не нашла совпадений в доступных каталогах. Уточни название или добавь исполнителя."
+            return "Не нашла аудиозаписей. Уточни название или добавь исполнителя."
         if buttons:
             return tracks
         return self.page(key, tracks, 0)
 
     def page(self, key, tracks, start):
-        self.sessions[key] = (time.monotonic() + 300, tracks, start)
         if len(tracks) == 1:
-            return tracks[0].detail()
+            return tracks[0]
+        self.sessions[key] = (time.monotonic() + 300, tracks, start)
         lines = [
             f"{i}. {t.label()}"
             for i, t in enumerate(tracks[start : start + PAGE], start + 1)
@@ -233,71 +190,138 @@ class MusicSearch:
         return (
             "🎵 Нашла такие треки\n"
             + "\n".join(lines)
-            + "\n\nПришли номер, и я дам ссылку."
+            + "\n\nПришли номер, и я пришлю аудио."
             + more
         )
 
 
-async def bridge(**payload):
-    import json
+SOCKET = "/run/tt-music/results.sock"
 
+
+async def connect(**payload):
     async with asyncio.timeout(16):
-        reader, writer = await asyncio.open_unix_connection(
-            "/run/tt-music/results.sock"
-        )
+        reader, writer = await asyncio.open_unix_connection(SOCKET)
         try:
             writer.write(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
             await writer.drain()
-            return json.loads(await reader.readline())
-        finally:
+            return json.loads(await reader.readline()), reader, writer
+        except BaseException:
             writer.close()
-            await writer.wait_closed()
+            raise
+
+
+async def bridge(**payload):
+    result, _, writer = await connect(**payload)
+    writer.close()
+    return result
+
+
+def guard(rt, row, owner):
+    cid = row["contact_id"]
+    settings = rt.store.settings()
+    contact = rt.store.contact(cid)
+    if owner:
+        rt.control.require(cid, row["telegram_id"], True)
+        if cid != settings["owner_id"] or contact["kind"] != "private":
+            raise ValueError("Поиск закрыт")
+    if (
+        not settings["enabled"]
+        or not contact["enabled"]
+        or not rt.telegram.ready()
+        or not rt.store.context_record_active(row)
+        or (contact["kind"] == "group" and not settings["group_enabled"])
+    ):
+        raise ValueError("Поиск закрыт")
+    rt.telegram.require_unblocked(cid)
+
+
+async def deliver_track(rt, row, track, before=None):
+    cid = row["contact_id"]
+    async with rt.send_lock:
+        guard(rt, row, owner=before is None)
+        rt.rate_check(cid, time.time(), rt.store.settings())
+        if before is not None:
+            before()
+        sent = await rt.telegram.client.send_file(
+            cid, track.document, reply_to=row["telegram_id"], parse_mode=None
+        )
+        rt.store.message(cid, "assistant", "🎵 " + track.label(), sent.id, "media")
+    return ""
+
+
+async def selections(rt, row, tracks, account, reader, writer):
+    # The companion can select an index, never a document or a destination.
+    used = set()
+    try:
+        async with asyncio.timeout(1800):
+            while line := await reader.readline():
+                index = json.loads(line).get("index")
+                if (
+                    type(index) is not int
+                    or not 0 <= index < len(tracks)
+                    or index in used
+                ):
+                    continue
+                if account != rt.telegram.account_id:
+                    break
+                used.add(index)
+                await deliver_track(rt, row, tracks[index])
+    except (TimeoutError, ConnectionError):
+        pass
+    except Exception as exc:
+        rt.store.event("Выбор музыки: " + type(exc).__name__, "error")
+    finally:
+        writer.close()
 
 
 async def deliver_buttons(rt, row, tracks, before):
-    """Only a current owner request can place a menu in the owner's conversation."""
+    """Bind the keyboard to one authenticated request and the original chat."""
     cid, mid = row["contact_id"], row["telegram_id"]
-
-    def guard():
-        rt.control.require(cid, mid, True)
-        if cid != rt.store.settings()["owner_id"] or not rt.store.scope_active(
-            rt.store.record_scope(row)
-        ):
-            raise asyncio.CancelledError()
-        rt.telegram.require_unblocked(cid)
-
-    guard()
-    items = [
-        dict(name=f"{t.artist} {t.title}", label=t.label(), source=t.source, url=t.url)
-        for t in tracks[:25]
-    ]
+    guard(rt, row, owner=True)
+    account = rt.telegram.account_id
+    items = [dict(label=t.label()) for t in tracks[:25]]
     try:
-        info = await bridge(owner=cid, account=rt.telegram.account_id, tracks=items)
+        info, reader, writer = await connect(
+            op="menu", owner=cid, account=account, tracks=items
+        )
     except (OSError, ValueError, TimeoutError):
-        info = {}
-    if not info.get("ticket"):
         return "Не смогла открыть кнопки. Попробуй поиск ещё раз чуть позже."
-    choice = None
-    if info.get("inline"):
-        try:
-            async with asyncio.timeout(12):
-                results = await rt.telegram.client.inline_query(
-                    info["bot"], info["ticket"], entity=cid
-                )
-                choice = next((x for x in results if x.result.id == info["ticket"]), None)
-        except Exception:
-            # No message has been dispatched. A private menu is still safe.
-            choice = None
-    async with rt.send_lock:
-        guard()
-        rt.rate_check(cid, time.time(), rt.store.settings())
-        before()
-        if choice:
-            sent = await choice.click(cid, reply_to=mid)
-            if sent and getattr(sent, "id", None):
-                rt.store.message(cid, "assistant", "🎧 Выбери трек", sent.id, "media")
-            return ""
-        result = await bridge(op="private", owner=cid, ticket=info["ticket"])
-        if result.get("ok"):
-            return "🎧 Кнопки с треками в личном чате с @" + info["bot"] + "."
-        return "Не получилось открыть кнопки в чате с ботом."
+    listening = False
+    try:
+        if not info.get("ticket"):
+            return "Не смогла открыть кнопки. Повтори поиск."
+        choice = None
+        if info.get("inline"):
+            try:
+                async with asyncio.timeout(12):
+                    results = await rt.telegram.client.inline_query(
+                        info["bot"], info["ticket"], entity=cid
+                    )
+                    choice = next(
+                        (x for x in results if x.result.id == info["ticket"]), None
+                    )
+            except Exception:
+                # The menu hasn't been sent yet. Try the owner's private bot chat.
+                pass
+        async with rt.send_lock:
+            guard(rt, row, owner=True)
+            rt.rate_check(cid, time.time(), rt.store.settings())
+            before()
+            if choice:
+                sent = await choice.click(cid, reply_to=mid)
+                if sent and getattr(sent, "id", None):
+                    rt.store.message(
+                        cid, "assistant", "🎧 Выбери трек", sent.id, "media"
+                    )
+                answer = ""
+            else:
+                result = await bridge(op="private", owner=cid, ticket=info["ticket"])
+                if not result.get("ok"):
+                    return "Не получилось открыть кнопки в чате с ботом."
+                answer = "🎧 Кнопки с треками в личном чате с @" + info["bot"] + "."
+        rt.spawn(selections(rt, row, tracks[:25], account, reader, writer))
+        listening = True
+        return answer
+    finally:
+        if not listening:
+            writer.close()
