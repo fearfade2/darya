@@ -900,16 +900,20 @@ class Runtime:
                     if studio is not None:
                         control_answer = studio
                 music_answer = None
-                if not proactive and studio is None and image_prompt is None and len(current_messages)==1:
+                from .music_search import Track, deliver_buttons, deliver_track, music_text, LOOKUP
+                music_row = current_messages[0] if len(current_messages)==1 else None
+                if contact["kind"] == "group" and traced:
+                    music_row = next((r for r in reversed(current_messages) if not r["forwarded"]
+                        and LOOKUP.fullmatch(music_text(r["text"], self.telegram.account_username))), music_row)
+                if not proactive and studio is None and image_prompt is None and music_row is not None:
                     topic = self.store.group_topic(contact_id, telegram_id) if contact["kind"]=="group" else 0
-                    buttons = bool(owner and contact_id == settings['owner_id'] and contact['kind']=='private')
-                    music_answer = await self.music_search.command(current_messages[0],topic,buttons=buttons)
-                    from .music_search import Track, deliver_buttons, deliver_track
+                    buttons = bool((owner and contact_id == settings['owner_id'] and contact['kind']=='private') or (traced and contact['kind']=='group'))
+                    music_answer = await self.music_search.command(music_row,topic,buttons=buttons)
                     if isinstance(music_answer, Track):
-                        music_answer = await deliver_track(self, current_messages[0], music_answer, before_dispatch)
+                        music_answer = await deliver_track(self, music_row, music_answer, before_dispatch)
                         state["committed"] = True
                     elif isinstance(music_answer, list):
-                        music_answer = await deliver_buttons(self, current_messages[0], music_answer, before_dispatch)
+                        music_answer = await deliver_buttons(self, music_row, music_answer, before_dispatch)
                         state["committed"] = True
                     if music_answer is not None:
                         format_ = 'text'

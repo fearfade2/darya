@@ -714,6 +714,64 @@ class NewLife(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await ask(self.insert("покажи музыку в профиле"), 0))
             query.assert_awaited_once_with(self.rt.telegram.client, "мелодия")
 
+    async def test_music_group_direct_reply(self):
+        from app.music_search import Track
+        from deploy.music_buttons import MusicButtons
+
+        self.s.upsert_contact(-20, "Group", kind="group")
+        self.s.update_settings({"group_enabled": True})
+        self.s.message(-20, "user", "даша найди песню стюардесса", 30, sender_id=11)
+        key = (-20, 11, 0, 0)
+        row = self.s.context_history(-20)[-1]
+        self.rt.group_pending[key] = dict(
+            telegram_id=30, first_message_id=row["id"], direct=True
+        )
+        self.rt.group_conversation.should_join = AsyncMock(return_value=True)
+        self.rt.telegram.account_id = 17
+        picked = NS(result=NS(id=None), click=AsyncMock(return_value=NS(id=55)))
+
+        async def route(bot, ticket, entity):
+            picked.result.id = ticket
+            return [picked]
+
+        client = NS(
+            inline_query=AsyncMock(side_effect=route),
+            send_file=AsyncMock(return_value=NS(id=56)),
+        )
+        self.rt.telegram.client = client
+        api = Mock()
+        api.telegram.return_value = {
+            "username": "musicbot",
+            "supports_inline_queries": True,
+        }
+        sock = str(Path(self.tmp.name) / "music.sock")
+        with patch("deploy.music_buttons.SOCKET", sock):
+            server = MusicButtons(api, 10, os.getuid()).start()
+        track = Track("Артист", "Песня", 120, object())
+        try:
+            with (
+                patch("app.music_search.SOCKET", sock),
+                patch("app.music_search.search", AsyncMock(return_value=[track])),
+            ):
+                await self.rt.reply(-20, telegram_id=30, prepared=True, group_key=key)
+            picked.click.assert_awaited_once_with(-20, reply_to=30)
+            cb = dict(id="c", inline_message_id="m", data=f"song:{picked.result.id}:t0")
+            for uid in (12, 11):
+                server.update({"callback_query": {**cb, "from": {"id": uid}}})
+                if uid == 12:
+                    self.assertIn("заново", api.telegram.call_args.kwargs["text"])
+            for _ in range(50):
+                if client.send_file.await_count:
+                    break
+                await asyncio.sleep(0.01)
+            client.send_file.assert_awaited_once_with(
+                -20, track.document, reply_to=30, parse_mode=None
+            )
+        finally:
+            await asyncio.to_thread(server.server.shutdown)
+            server.server.server_close()
+            self.rt.telegram.client = None
+
     async def test_music_inline_buttons_and_owner_isolation(self):
         from app.music_search import Track, deliver_buttons
         from deploy.music_buttons import MusicButtons

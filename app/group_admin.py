@@ -629,6 +629,9 @@ class GroupAdmin:
             names.add('@' + username.lstrip('@').casefold())
         prefix = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
         search_text = re.sub(r'^(?:' + prefix + r')[,\s:]+', '', text.lstrip(), flags=re.I) if prefix else text
+        from .music_search import LOOKUP
+        if LOOKUP.fullmatch(search_text.strip().rstrip("!?. ")):
+            return False
         api_search = parse_api_search(search_text)
         conversational=(len(plain)==1 and not plain.isdigit() or
             re.fullmatch(r'[\W_]+',plain) or

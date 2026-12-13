@@ -41,6 +41,8 @@ class Menu:
     account: int
     tracks: list
     stream: object
+    requester: int
+    group: bool
     private: bool = False
     used: set = field(default_factory=set)
 
@@ -69,7 +71,7 @@ class MusicButtons:
         if req.get("op") == "private":
             token = req.get("ticket", "")
             item = self.lookup(token)
-            if not item:
+            if not item or item.group:
                 return {}
             with self.lock:
                 if item.private:
@@ -79,6 +81,9 @@ class MusicButtons:
                 "sendMessage", chat_id=self.owner, **keyboard(item.tracks, token)
             )
             return {"ok": True}
+        requester = req.get("requester", self.owner)
+        if type(requester) is not int or requester <= 0:
+            return {}
         tracks = req.get("tracks")
         if (
             req.get("op") != "menu"
@@ -103,7 +108,14 @@ class MusicButtons:
             self.cache = {k: v for k, v in self.cache.items() if v.expires > now}
             if len(self.cache) >= 64:
                 return {}
-            self.cache[token] = Menu(now + 1800, req["account"], tracks, stream)
+            self.cache[token] = Menu(
+                now + 1800,
+                req["account"],
+                tracks,
+                stream,
+                requester,
+                "requester" in req,
+            )
         return dict(
             ticket=token,
             bot=me["username"],
@@ -148,7 +160,8 @@ class MusicButtons:
         if (
             not item
             or not dest
-            or cb["from"]["id"] != self.owner
+            or cb["from"]["id"] != item.requester
+            or (item.group and not cb.get("inline_message_id"))
             or int(m[3]) >= len(item.tracks)
             or (m[2] == "p" and int(m[3]) % PAGE)
         ):

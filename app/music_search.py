@@ -55,10 +55,17 @@ async def search(client, query):
             for _ in range(5):
                 collect_audio(results, tracks, seen)
                 offset = getattr(results, "next_offset", None)
-                if not offset or offset in offsets or len(tracks) >= 25 or len(offsets) == 4:
+                if (
+                    not offset
+                    or offset in offsets
+                    or len(tracks) >= 25
+                    or len(offsets) == 4
+                ):
                     break
                 offsets.add(offset)
-                results = await client.inline_query("ShazamMusicListener_bot", query, offset=offset)
+                results = await client.inline_query(
+                    "ShazamMusicListener_bot", query, offset=offset
+                )
     except (TimeoutError, OSError, ValueError, errors.RPCError):
         if not tracks:
             raise
@@ -95,6 +102,20 @@ def collect_audio(results, tracks, seen):
             break
 
 
+def music_text(text, username=""):
+    text = text.strip()
+    if username:
+        text = re.sub(
+            r"^@" + re.escape(username.lstrip("@")) + r"[,\s:]+", "", text, flags=re.I
+        )
+    return re.sub(
+        r"^(?:(?:даша|даш|дарья|дашка|дашенька|пожалуйста|можешь)[,\s:]+)+",
+        "",
+        text,
+        flags=re.I,
+    ).rstrip("!?. ")
+
+
 class MusicSearch:
     def __init__(self, telegram):
         self.telegram = telegram
@@ -113,12 +134,7 @@ class MusicSearch:
         key = (row["contact_id"], row["sender_id"], topic, row["context_generation"])
         now = time.monotonic()
         self.sessions = {k: v for k, v in self.sessions.items() if v[0] > now}
-        text = re.sub(
-            r"^(?:(?:даша|даш|дарья|пожалуйста|можешь)[,\s]+)+",
-            "",
-            row["text"].strip(),
-            flags=re.I,
-        ).rstrip("!?. ")
+        text = music_text(row["text"], self.telegram.account_username)
         match = LOOKUP.fullmatch(text)
         session = self.sessions.get(key)
         if match:
@@ -238,7 +254,18 @@ def guard(rt, row, owner):
     cid = row["contact_id"]
     settings = rt.store.settings()
     contact = rt.store.contact(cid)
-    if owner:
+    if owner and contact["kind"] == "group":
+        if (
+            not row["sender_id"]
+            or row["sender_id"] <= 0
+            or row["forwarded"]
+            or not rt.store.rows(
+                "SELECT 1 FROM messages WHERE id=? AND contact_id=? AND telegram_id=? AND sender_id=? AND role='user' AND forwarded=0",
+                (row["id"], cid, row["telegram_id"], row["sender_id"]),
+            )
+        ):
+            raise ValueError("Поиск закрыт")
+    elif owner:
         rt.control.require(cid, row["telegram_id"], True)
         if cid != settings["owner_id"] or contact["kind"] != "private":
             raise ValueError("Поиск закрыт")
@@ -263,7 +290,14 @@ async def deliver_track(rt, row, track, before=None):
         sent = await rt.telegram.client.send_file(
             cid, track.document, reply_to=row["telegram_id"], parse_mode=None
         )
-        rt.store.message(cid, "assistant", "🎵 " + track.label(), sent.id, "media")
+        rt.store.message(
+            cid,
+            "assistant",
+            "🎵 " + track.label(),
+            sent.id,
+            "media",
+            reply_to_telegram_id=row["telegram_id"],
+        )
     return ""
 
 
@@ -296,11 +330,17 @@ async def deliver_buttons(rt, row, tracks, before):
     """Bind the keyboard to one authenticated request and the original chat."""
     cid, mid = row["contact_id"], row["telegram_id"]
     guard(rt, row, owner=True)
+    group = rt.store.contact(cid)["kind"] == "group"
+    owner_id = rt.store.settings()["owner_id"]
     account = rt.telegram.account_id
     items = [dict(label=t.label()) for t in tracks[:25]]
     try:
         info, reader, writer = await connect(
-            op="menu", owner=cid, account=account, tracks=items
+            op="menu",
+            owner=owner_id,
+            account=account,
+            tracks=items,
+            **({"requester": row["sender_id"]} if group else {}),
         )
     except (OSError, ValueError, TimeoutError):
         return "Не смогла открыть кнопки. Попробуй поиск ещё раз чуть позже."
@@ -321,6 +361,8 @@ async def deliver_buttons(rt, row, tracks, before):
             except Exception:
                 # The menu hasn't been sent yet. Try the owner's private bot chat.
                 pass
+        if group and not choice:
+            return "В этой группе не удалось открыть кнопки для музыки."
         async with rt.send_lock:
             guard(rt, row, owner=True)
             rt.rate_check(cid, time.time(), rt.store.settings())
@@ -329,7 +371,12 @@ async def deliver_buttons(rt, row, tracks, before):
                 sent = await choice.click(cid, reply_to=mid)
                 if sent and getattr(sent, "id", None):
                     rt.store.message(
-                        cid, "assistant", "🎧 Выбери трек", sent.id, "media"
+                        cid,
+                        "assistant",
+                        "🎧 Выбери трек",
+                        sent.id,
+                        "media",
+                        reply_to_telegram_id=mid,
                     )
                 answer = ""
             else:
