@@ -20,6 +20,7 @@ from .voice import CallUnavailable, MAX_VOICE_BYTES, MAX_VOICE_SECONDS
 from .session_guard import SessionGuard, GuardPolicyError, SECURITY_PEER, security_message
 from .telegram_api_checks import TelegramApiChecks
 from .privacy import redact_credentials
+from .owner_codex import OwnerCodex
 from .topic_api_keys import configure_topic_key, keys_from_topic_posts, topic_keys
 from .telegram_format import telegram_text
 
@@ -83,6 +84,7 @@ class Telegram:
         self.group_admin = None
         self.group_conversation = None
         self.api_checks = TelegramApiChecks(self)
+        self.owner_codex = OwnerCodex(self)
         self.voice_engine = None
         self.voice_slots = asyncio.Semaphore(2)
         self.group_voice_pending = {}
@@ -117,6 +119,7 @@ class Telegram:
         self.next_presence = time.time() + 30 * 60
 
     async def drop(self):
+        self.owner_codex.close()
         await self.session_guard.stop()
         if self.before_drop:
             await self.before_drop()
@@ -499,6 +502,8 @@ class Telegram:
                 self.session_guard.wake.set()
                 return
             if not sender or sender.id == self.account_id:
+                return
+            if await self.owner_codex.handle(event, sender):
                 return
             if await configure_topic_key(self, event, sender):
                 return

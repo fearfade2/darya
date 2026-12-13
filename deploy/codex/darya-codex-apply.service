@@ -1,0 +1,11 @@
+[Unit]
+Description=Apply one owner-confirmed Darya update
+
+[Service]
+Type=oneshot
+User=user
+Group=user
+EnvironmentFile=/etc/darya-codex-owner
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/darya-codex/apply.py
+TimeoutStartSec=240
+UMask=0077

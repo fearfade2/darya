@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for an approved owner release
+
+[Path]
+PathExists=/data/workspace/darya/data/codex-request.json
+
+[Install]
+WantedBy=multi-user.target

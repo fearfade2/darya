@@ -1,0 +1,29 @@
+[Unit]
+Description=Isolated Darya coding session
+
+[Service]
+User=darya-codex
+Group=darya-codex
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/darya-codex/worker.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Environment=HOME=/var/lib/darya-codex
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectControlGroups=true
+ProtectProc=invisible
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/darya-codex
+TemporaryFileSystem=/data:ro /run:ro
+BindReadOnlyPaths=/data/workspace/darya/app /data/workspace/darya/tests /data/workspace/darya/web /data/workspace/darya/.venv
+InaccessiblePaths=-/var/lib/private
+TimeoutStopSec=5
+MemoryMax=1700M
+TasksMax=160

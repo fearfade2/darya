@@ -1,0 +1,12 @@
+[Unit]
+Description=Local owner coding sessions for Darya
+
+[Socket]
+ListenStream=/run/darya-codex.sock
+SocketUser=user
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target
