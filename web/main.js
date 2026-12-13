@@ -1,8 +1,8 @@
 const $ = (id) => document.getElementById(id);
-let currentPage = 'character', state, contacts = [], selectedContact = null, previewHistory = [], telegramEditing = false, showArchive = false;
+let currentPage = 'overview', state, contacts = [], selectedContact = null, previewHistory = [], telegramEditing = false, showArchive = false;
 let toastTimer, refreshRunning = false;
 let websiteJobId = null;
-const titles = {character:'Характер и голос',behavior:'Поведение и фото',websites:'Сайты и объявления',contacts:'Диалоги',memory:'Память',tasks:'Её планы',connections:'Подключения',events:'Журнал действий',access:'Доступ',gifts:'Подарки',hermes:'Hermes и задачи',media:'Медиатека'};
+const titles = {overview:'Обзор',character:'Характер и голос',behavior:'Поведение и фото',websites:'Сайты и объявления',contacts:'Диалоги',memory:'Память',tasks:'Планы',connections:'Подключения',events:'Журнал действий',access:'Доступ',gifts:'Подарки',hermes:'Hermes и задачи',media:'Медиатека'};
 const behaviorChecks=['natural_enabled','split_replies','reactions_enabled','presence_enabled','vision_enabled',
   'group_enabled','group_public_requests_enabled','group_auto_reply_enabled'];
 const behaviorNumbers=['typing_cps','read_delay_min','read_delay_max','reply_delay_min','reply_delay_max','burst_window','presence_interval_min','presence_interval_max','presence_duration_min','presence_duration_max'];
@@ -52,7 +52,21 @@ async function busy(button, work) {
   catch (error) { toast(error.message || 'Сервер не ответил', true); }
   finally { controls.forEach(control => control.disabled = false); button?.removeAttribute('aria-busy'); if(button?.form === $('telegram-code-form'))updateResendButton(); }
 }
-function showLogin() { $('login-screen').hidden=false; $('app-shell').hidden=true; }
+function showLogin() {
+  document.querySelectorAll('dialog[open]').forEach(dialog=>dialog.close());
+  menuOpen(false);
+  $('login-password').type='password';
+  $('peek').setAttribute('aria-pressed','false');
+  $('peek').setAttribute('aria-label','Показать пароль');
+  if(previewHistory.length) clearPreview();
+  $('toast').hidden=true;
+  $('preview-input').value='';
+  selectedContact = null;
+  $('contact-filter').value='';
+  $('login-screen').hidden=false;
+  $('app-shell').hidden=true;
+  document.title='Дарья · Вход';
+}
 function showApp() { $('login-screen').hidden=true; $('app-shell').hidden=false; }
 function date(value) { return new Date(value * 1000).toLocaleString('ru-RU', {day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}); }
 function bubble(text, role, created) {
@@ -62,11 +76,19 @@ function bubble(text, role, created) {
   return item;
 }
 async function page(name) {
+  if (!Object.hasOwn(titles, name)) name = 'overview';
   currentPage = name;
+  if (!location.hash) history.replaceState(null,'','#'+name);
+  else if (location.hash !== '#'+name) history.pushState(null,'','#'+name);
+  document.title = titles[name] + ' · Дарья';
+  window.scrollTo(0,0);
   document.querySelectorAll('.page').forEach(el => el.classList.toggle('active', el.id === 'page-' + name));
   document.querySelectorAll('[data-page]').forEach(el => {el.classList.toggle('active', el.dataset.page === name);el.setAttribute('aria-current', el.dataset.page === name ? 'page' : 'false');});
   $('breadcrumb').textContent = titles[name];
-  $('sidebar').classList.remove('open');
+  const activeLink=document.querySelector('.nav-item.active');
+  if(activeLink && !matchMedia('(max-width:900px)').matches)activeLink.scrollIntoView({block:'nearest'});
+  menuOpen(false);
+  if (name==='overview') { renderOverview(); await recentEvents(); }
   try {
     if (name === 'contacts' || name === 'memory' || name === 'tasks') await loadContacts();
     if (name === 'tasks') await loadTasks();
@@ -81,7 +103,15 @@ async function page(name) {
   } catch(error) { toast(error.message, true); }
 }
 document.querySelectorAll('[data-page]').forEach(button => button.addEventListener('click', () => page(button.dataset.page)));
-$('menu').addEventListener('click', () => $('sidebar').classList.toggle('open'));
+$('menu').addEventListener('click', () => menuOpen(!$('sidebar').classList.contains('open')));
+$('shade').onclick=()=>menuOpen(false);
+$('peek').onclick=()=>{
+  const visible=$('login-password').type==='password';
+  $('login-password').type=visible?'text':'password';
+  $('peek').setAttribute('aria-pressed',String(visible));
+  $('peek').setAttribute('aria-label',visible?'Скрыть пароль':'Показать пароль');
+};
+addEventListener('popstate',()=>{if(!$('app-shell').hidden)page(location.hash.slice(1)||'overview')});
 $('login-form').addEventListener('submit', async event => {
   event.preventDefault();
   $('login-error').textContent = '';
@@ -99,10 +129,12 @@ $('logout').addEventListener('click', () => busy($('logout'), async () => {await
 function applyStatus(initial = false) {
   const running = state.settings.enabled;
   $('enabled').checked = running;
-  $('run-caption').textContent = running ? 'Дарья включена' : 'Дарья на паузе';
+  $('run-caption').textContent = running ? 'Дарья включена' : 'На паузе';
   $('run-label').textContent = running ? 'Готова к разговору' : 'На паузе';
   $('status-dot').classList.toggle('running', running && state.telegram.connected);
-  $('side-state').textContent = state.telegram.connected ? state.telegram.name : 'Пока не подключена';
+  $('side-state').textContent = state.telegram.name || 'Дарья';
+  if (!state.telegram.connected) $('run-label').textContent='Telegram отключён';
+  renderOverview();
   $('nav-contact-count').textContent = state.counts.contacts;
   $('nav-task-count').textContent = state.counts.pending;
   $('footer-counts').textContent = `${state.counts.messages} сообщений · ${state.counts.memories} воспоминаний`;
@@ -142,6 +174,12 @@ function applyStatus(initial = false) {
   updateQrView();
   if (initial) {
     const s = state.settings;
+    for(const input of document.querySelectorAll('[data-voice]')){
+      const value=s[input.dataset.voice];
+      if(input.type==='checkbox')input.checked=!!value;
+      else input.value=value;
+      input.dataset.saved=String(value);
+    }
     $('persona').value = s.persona;
     $('voice-persona').value = s.voice_persona;
     $('proactive-enabled').checked = s.proactive_enabled;
@@ -185,16 +223,24 @@ async function refresh() {
   refreshRunning = true;
   try {
     state = await api('/status'); applyStatus();
+    if (currentPage === 'overview') await recentEvents();
     if (currentPage === 'contacts') {await loadContacts();if (selectedContact) await loadConversation(true);}
     if (currentPage === 'tasks') await loadTasks();
     if (currentPage === 'hermes') await loadHermes();
     if (currentPage === 'websites') await loadWebsiteJob();
     if (currentPage === 'telegram') await loadTelegramPage(false);
     if (currentPage === 'publications') await loadPublications(false);
-  } catch(error) { /* Explicit actions show errors; polling stays quiet during reconnects. */ }
+  } catch(error) {
+    if(currentPage==='overview') showOffline();
+  }
   finally {refreshRunning = false;}
 }
-async function initialize() { state=await api('/status');applyStatus(true);await loadContacts();showApp(); }
+async function initialize() {
+  state=await api('/status');
+  applyStatus(true);
+  showApp();
+  await page(location.hash.slice(1)||'overview');
+}
 $('enabled').addEventListener('change', async () => {
   const enabled = $('enabled').checked;
   $('enabled').disabled = true;
@@ -313,8 +359,17 @@ async function loadContacts(){
     const button=node('button',undefined,'contact-row');button.classList.toggle('selected',contact.id===selectedContact);
     button.append(node('span',(contact.name||'д')[0].toLowerCase(),'avatar'));
     const copy=node('div');copy.append(node('span',contact.name,'contact-name'),node('small',contact.kind==='group'?'Группа · по обращению':contact.proactive?'Может писать первой':'Только отвечает'));
-    button.append(copy);button.addEventListener('click',()=>busy(button,async()=>{selectedContact=contact.id;await loadConversation();await loadContacts();}));list.append(button);
+    button.append(copy);
+    button.addEventListener('click',()=>busy(button,async()=>{
+      if(selectedContact!==contact.id)showArchive=false;
+      selectedContact=contact.id;
+      await loadConversation();
+      await loadContacts();
+      if(innerWidth<=760) $('conversation-heading').scrollIntoView({block:'start'});
+    }));
+    list.append(button);
   }
+  filterContacts();
   for(const id of ['memory-contact','task-contact','media-contact']){
     const select=$(id), selected=select.value;select.replaceChildren(new Option('Выбрать собеседника',''));
     for(const contact of contacts)select.add(new Option(contact.name,String(contact.id)));
@@ -748,7 +803,7 @@ setInterval(refresh,15000);
 setInterval(updateResendButton,1000);
 setInterval(updateQrView,1000);
 setInterval(()=>{if(state?.telegram?.state==='qr')refresh();},2000);
-api('/auth').then(async data=>{if(data.authenticated)await initialize();else showLogin();}).catch(error=>{$('login-error').textContent='Сервер пока не отвечает. Повтори через минуту';});
+
 
 $('contact-profile-form').addEventListener('submit',event=>{event.preventDefault();busy(event.submitter,async()=>{
  await api(`/contacts/${selectedContact}`,'PATCH',{enabled:$('contact-enabled').checked,proactive:$('contact-proactive').checked,birthday:$('contact-birthday').value,notes:$('contact-notes').value,persona:$('contact-persona').value,hermes_allowed:$('contact-hermes').checked,calls_allowed:$('contact-calls').checked});toast('Профиль собеседника сохранён');
@@ -813,3 +868,398 @@ $('media-upload-form').addEventListener('submit',event=>{event.preventDefault();
 $('media-send-form').addEventListener('submit',event=>{event.preventDefault();busy(event.submitter,async()=>{
  await api('/media/send','POST',{contact_id:+$('media-contact').value,filename:$('media-choice').value,caption:$('media-caption').value});toast('Файл отправлен');
 });});
+
+// Overview and keyboard navigation. Control values always come from /status.
+$('voice-controls').addEventListener('submit',event=>{
+  event.preventDefault();
+  const values={};
+  for(const field of $('voice-controls').querySelectorAll('[data-voice]')){
+    const value=field.type==='checkbox'?field.checked:field.type==='number'?field.valueAsNumber:field.value;
+    if(String(value)!==field.dataset.saved)values[field.dataset.voice]=value;
+  }
+  if(!Object.keys(values).length)return toast('Нет изменений');
+  if(values.calls_enabled===false && state.calls?.connected && !confirm('Выключить звонки и завершить текущий вызов?'))return;
+  busy(event.submitter,async()=>{
+    await api('/settings','PATCH',values);
+    Object.assign(state.settings,values);
+    for(const field of $('voice-controls').querySelectorAll('[data-voice]')){
+      if(Object.hasOwn(values,field.dataset.voice))field.dataset.saved=String(values[field.dataset.voice]);
+    }
+    renderOverview();
+    toast('Параметры голоса и звонков сохранены');
+  });
+});
+function menuOpen(open){
+  $('sidebar').classList.toggle('open',open);
+  $('menu').setAttribute('aria-expanded',String(open));
+  $('shade').hidden=!open;
+  document.querySelector('main').inert=open;
+}
+matchMedia('(max-width:900px)').addEventListener('change',()=>menuOpen(false));
+function filterContacts(){
+  const query=$('contact-filter').value.toLocaleLowerCase().trim();
+  const buttons=$('contact-list').querySelectorAll('button.contact-row');
+  buttons.forEach((b,i)=>{
+    const c=contacts[i];
+    b.hidden=!!query && ![c.name,c.username,c.id].some(x=>String(x||'').toLocaleLowerCase().includes(query));
+  });
+  $('no-contacts')?.remove();
+  if(buttons.length && ![...buttons].some(b=>!b.hidden)){
+    const msg=node('p','Ничего не найдено','empty-state');
+    msg.id='no-contacts';$('contact-list').append(msg);
+  }
+}
+$('contact-filter').addEventListener('input',filterContacts);
+
+function renderOverview(){
+  const {settings:s,counts,telegram:tg,ai,image_generation:image,calls}=state;
+  for(const key of ['contacts','messages','pending','memories']){
+    $('count-'+key).textContent=Number(counts[key]).toLocaleString('ru-RU');
+  }
+  const live=s.enabled && tg.connected;
+  const limited=state.flood_until*1000>Date.now();
+  $('d-status').classList.toggle('live',live && !limited);
+  $('d-status').textContent=!s.enabled?'Ответы на паузе':!tg.connected?'Подключи аккаунт Telegram':
+    limited?'Пауза по лимиту Telegram':tg.processing_messages || state.busy?.length?'Отвечает на сообщения':'Готова к разговору';
+  const flag=(id,description,active,on,off,warning=false)=>{
+    const badge=$('health-'+id);
+    badge.textContent=active?on:off;
+    badge.className='badge'+(active?' good':warning?' warn':'');
+    $('desc-'+id).textContent=description;
+  };
+  flag('tg',tg.name||'Аккаунт для переписки',tg.connected,'Подключён','Нет связи',true);
+  flag('ai',s.ai_model||'Модель для переписки',ai.configured,'Настроена','Нет ключа',true);
+  flag('img',s.image_generation_model||'Модель изображений',image?.enabled&&image?.configured,'Настроена',image?.enabled?'Нет ключа':'Выкл.',image?.enabled);
+  const calling=calls?.connected;
+  const callStatus=calling ? (calls.speaking?'Дарья говорит':'Идёт разговор')+' · '+Math.floor(calls.duration_seconds/60)+' мин' :
+    !s.calls_enabled?'Звонки выключены':!calls?.available?'Нет подключения к звонкам':'Сейчас нет активного звонка';
+  $('voice-live').textContent=callStatus;
+  flag('call',calling?callStatus:'Голосовые вызовы',calls?.available&&s.calls_enabled,calling?'В звонке':'Доступны',s.calls_enabled?'Недоступны':'Выкл.',s.calls_enabled);
+  document.querySelectorAll('[data-quick]').forEach(input=>{
+    if(!input.disabled) input.checked=!!s[input.dataset.quick];
+  });
+}
+function showOffline(){
+  $('d-status').textContent='Нет связи с сервером · данные устарели';
+  $('d-status').classList.remove('live');
+}
+let eventLoad=0;
+async function recentEvents(){
+  const id=++eventLoad;
+  const list=$('recent-events');
+  try{
+    const rows=await api('/events');
+    if(id!==eventLoad || currentPage!=='overview')return;
+    list.replaceChildren();
+    for(const entry of rows.slice(0,4)){
+      const row=node('div',undefined,'event-row '+(entry.level==='error'?'error':''));
+      row.append(node('p',entry.text),node('span',date(entry.created),'event-time'));
+      list.append(row);
+    }
+    if(!rows.length)list.append(node('p','Здесь появятся последние действия Дарьи','empty-state'));
+  }catch{
+    if(id===eventLoad)list.replaceChildren(node('p','Не удалось прочитать журнал','empty-state'));
+  }
+}
+$('sync').onclick=()=>busy($('sync'),async()=>{
+  try{
+    state=await api('/status');applyStatus();await recentEvents();toast('Данные обновлены');
+  }catch(error){showOffline();throw error}
+});
+document.querySelectorAll('[data-quick]').forEach(input=>{
+  input.onchange=async()=>{
+    const key=input.dataset.quick, value=input.checked;
+    input.disabled=true;
+    try{
+      await api('/settings','PATCH',{[key]:value});
+      state.settings[key]=value;
+      const field=behaviorInput(key);
+      if(field)field.checked=value;
+      toast(input.getAttribute('aria-label')+' · '+(value?'включено':'выключено'));
+    }catch(error){input.checked=!value;toast(error.message,true)}
+    finally{input.disabled=false}
+  };
+});
+
+function reveal(target){
+  if(!target)return;
+  for(let el=target;el;el=el.parentElement)if(el.tagName==='DETAILS')el.open=true;
+  const area=target.closest('.panel')||target;
+  const dest=area.offsetHeight<innerHeight-115?area:target;
+  dest.scrollIntoView({block:'start'});
+  if(target.matches('input,textarea,select,button'))target.focus({preventScroll:true});
+  if(!matchMedia('(prefers-reduced-motion: reduce)').matches)
+    dest.animate([{boxShadow:'0 0 0 2px #ff868b'},{boxShadow:'0 0 0 2px transparent'}],{duration:900});
+}
+async function navigate(name,target){
+  await page(name);
+  if(currentPage===name && !$('app-shell').hidden)reveal(target);
+}
+document.querySelectorAll('[data-go]').forEach(btn=>{
+  btn.onclick=()=>navigate(btn.dataset.go,$(btn.dataset.target));
+});
+const searchItems=[];
+const normal=s=>s.toLocaleLowerCase().replaceAll('ё','е').replace(/\s+/g,' ').trim();
+function indexSettings(){
+  for(const button of document.querySelectorAll('.nav-item')){
+    const name=button.dataset.page;
+    searchItems.push({name,title:titles[name],section:true});
+  }
+  for(const pane of document.querySelectorAll('.page:not(#page-overview)')){
+    const name=pane.id.slice(5);
+    const headings=[...pane.querySelectorAll('h2')].filter(el=>el.textContent.trim());
+    const jump=node('div',undefined,'page-jumps');
+    for(const target of headings){
+      const title=target.textContent.trim();
+      searchItems.push({name,title,target});
+      if(['behavior','connections','telegram','character'].includes(name)){
+        const short={'Характер в переписке':'Переписка','Характер в голосовом общении':'Манера речи','Поговори с ней':'Пробный чат','Инициатива и лимиты':'Лимиты','Иногда просто в сети':'Статус онлайн'};
+        const btn=node('button',short[title]||title);btn.type='button';
+        btn.onclick=()=>reveal(target);jump.append(btn);
+      }
+    }
+    if(jump.children.length>1)pane.querySelector('.page-heading')?.after(jump);
+    for(const target of pane.querySelectorAll('label input[id],label select[id],label textarea[id]')){
+      const label=target.closest('label');
+      if(target.type==='hidden')continue;
+      const title=(label.querySelector('strong,span:not(.hint)')?.textContent ||
+        [...label.childNodes].filter(n=>n.nodeType===3).map(n=>n.textContent).join(' ')).trim();
+      if(title.length>=4 && title.length<95)searchItems.push({name,target,title});
+    }
+  }
+}
+addEventListener('DOMContentLoaded',()=>{
+  indexSettings();
+  api('/auth').then(async data=>{if(data.authenticated)await initialize();else showLogin();}).catch(error=>{$('login-error').textContent='Сервер пока не отвечает. Повтори через минуту';});
+});
+function findSettings(){
+  const result=$('find-results');
+  result.replaceChildren();
+  const q=normal($('find-input').value).split(' ').filter(Boolean);
+  for(const item of searchItems){
+    if(!q.length && !item.section)continue;
+    if(item.target?.closest('[hidden]'))continue;
+    const searchable=normal(item.title+' '+titles[item.name]+' '+(item.target?.id||'').replaceAll('-',' '));
+    if(!q.every(term=>searchable.includes(term)))continue;
+    const btn=node('button');
+    btn.append(node('span',item.title),node('small',item.section?'Раздел':titles[item.name]));
+    btn.onclick=()=>{$('palette').close();navigate(item.name,item.target)};
+    result.append(btn);
+    if(result.children.length>=30)break;
+  }
+  if(!result.children.length)result.append(node('p','Ничего не найдено. Попробуй другое слово.'));
+  result.scrollTop=0;
+}
+$('finder').onclick=()=>{
+  menuOpen(false);$('find-input').value='';findSettings();$('palette').showModal();$('find-input').focus();
+};
+$('find-close').onclick=()=>$('palette').close();
+$('find-input').oninput=findSettings;
+$('palette').addEventListener('click',e=>{if(e.target===$('palette'))$('palette').close()});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape')menuOpen(false);
+  if((e.metaKey||e.ctrlKey)&&e.code==='KeyK'&&!$('app-shell').hidden&&!document.querySelector('dialog[open]')){
+    e.preventDefault();$('finder').click();
+  }
+  if(!$('palette').open)return;
+  const buttons=[...$('find-results').querySelectorAll('button')];
+  if(e.key==='Enter'&&e.target===$('find-input')){e.preventDefault();buttons[0]?.click()}
+  if(['ArrowDown','ArrowUp'].includes(e.key)){
+    e.preventDefault();
+    const idx=buttons.indexOf(e.target)+(e.key==='ArrowDown'?1:-1);
+    (buttons[idx]||$('find-input')).focus();
+  }
+});
+
+// Static pixel landscape. Render only when a visible canvas changes size.
+function drawNight(canvas){
+  const login=canvas.parentElement.id==='login-screen';
+  if(!canvas.clientWidth||!canvas.clientHeight)return;
+  const unit=login?3:2;
+  const w=canvas.width=Math.ceil(canvas.clientWidth/unit), h=canvas.height=Math.ceil(canvas.clientHeight/unit);
+  const c=canvas.getContext('2d');
+  let seed=93013;
+  const random=()=>((seed=(1664525*seed+1013904223)>>>0)/4294967296);
+  const n=max=>Math.floor(random()*max);
+  function rect(x,y,a,b,color){
+    c.fillStyle=color;c.fillRect(Math.floor(x),Math.floor(y),Math.ceil(a),Math.ceil(b));
+  }
+  function line(x,y,endX,endY,color){
+    const steps=Math.ceil(Math.max(Math.abs(x-endX),Math.abs(y-endY),1));
+    for(let i=0;i<=steps;i++)rect(x+(endX-x)*i/steps,y+(endY-y)*i/steps,1,1,color);
+  }
+  const sky=c.createLinearGradient(0,0,0,h*.9);
+  ['#221832','#64284c','#c04460','#ff806f','#ffce94'].forEach((col,i)=>sky.addColorStop(i/4,col));
+  rect(0,0,w,h,sky);
+  const moonX=Math.round(w*(login?(w<300 ? .78 : .76):.76));
+  const moonY=Math.round(h*(login ? .215 : w<270 ? .25 : .30));
+  const radius=Math.round(Math.min(w*.09,h*(login ? .103 : .172)));
+  const glow=c.createRadialGradient(moonX,moonY,radius,moonX,moonY,radius*3.1);
+  glow.addColorStop(0,'#ffb7968c');glow.addColorStop(1,'#ffb79600');
+  rect(0,0,w,h,glow);
+  for(let i=0;i<w*h/370;i++){
+    const x=n(w),y=n(h*.56);
+    rect(x,y,1,1,random()>.5?'#ffebc999':'#fbe5ff55');
+    if(i%14===0){rect(x-1,y,3,1,'#ffdfc8');rect(x,y-2,1,5,'#ffdfc8')}
+  }
+  for(let dy=-radius;dy<=radius;dy++){
+    const half=Math.floor(Math.sqrt(radius*radius-dy*dy));
+    rect(moonX-half,moonY+dy,half*2+1,1,dy<radius*.1?'#fff5d5':dy<radius*.6?'#ffe6c0':'#ffcead');
+  }
+  function cloud(x,y,size,body,edge){
+    for(let i=0;i<size;i++){
+      const high=Math.max(0,Math.sin(i/size*Math.PI)*(5+3*Math.sin(i/9)+2*Math.cos(i/4)));
+      rect(x+i,y-Math.floor(high),1,Math.floor(high)+1,body);
+    }
+    for(let j=0;j<7;j++)rect(x+n(size),y+n(6),n(size*.55)+5,1,edge);
+  }
+  for(let i=0;i<w/75;i++)cloud(n(w)-40,h*.37+n(h*.31),30+n(82),'#8c305570','#ffb5958c');
+  cloud(moonX-radius*2.7,moonY+radius*.53,radius*1.6,'#fc776caa','#ffb9bca3');
+  for(let j=0;j<3;j++){
+    const col=['#af4862','#713253','#412444'][j];
+    for(let x=0;x<w;x++){
+      const y=h*(.68+j*.082+.054*Math.sin(x/34+j*6)+.025*Math.cos(x/15)+.018*Math.sin(x/8))+n(2);
+      rect(x,y,1,h,col);
+    }
+  }
+  const lights=['#ffba98','#f994a9','#ffc898','#e29cc1','#ae92de'];
+  function buildings(base,color,scale){
+    for(let x=-4;x<w;){
+      const size=6+n(scale*14),top=base-n(scale*17)-6;
+      rect(x,top,size,h,color);
+      if(random()>.6)rect(x+2,top-3,4,3,color);
+      if(random()>.8){rect(x+4,top-9,1,9,color);rect(x+4,top-9,1,1,'#ff889a')}
+      for(let y=top+3;y<h;y+=4)for(let k=x+2;k<x+size-2;k+=4)
+        if(random()>.61)rect(k,y,2,1,lights[n(5)]);
+      x+=size+1;
+    }
+  }
+  buildings(h*.91,'#3e213e',1);buildings(h*1.03,'#241930',1.45);
+  // Lattice radio tower, lit observation decks and aerial.
+  const scale=h/110,x=Math.round(w*(login ? .19 : w>310 ? .575 : .53)),y=Math.round(h*.16);
+  const tower='#32162f';
+  if(w>260 || login){
+    for(let k=0;k<94;k++){
+      const half=(1+Math.pow(k/75,2.7)*11)*scale;
+      for(const side of [-1,1]){
+        rect(x+side*half,y+k*scale,scale,scale,tower);
+        if(k%7===0)line(x-half,y+k*scale,x+half,y+(k+6)*scale,tower);
+        if(k%7===0)line(x+half,y+k*scale,x-half,y+(k+6)*scale,tower);
+      }
+    }
+    for(const [dy,width] of [[22,4],[42,8]]){
+      rect(x-width*scale,y+dy*scale,2*width*scale,4*scale,tower);
+      rect(x-(width-1)*scale,y+(dy+1)*scale,2*(width-1)*scale,scale,'#ffb880');
+    }
+    rect(x,y-8*scale,1,10*scale,tower);rect(x,y-9*scale,1,2,'#ff8996');
+  }
+  const dark='#170f20',pole=Math.round(w*.926);
+  for(let i=0;i<3;i++){
+    for(let x=0;x<w;x++){
+      const ratio=(pole-x)/Math.max(180,w*.54);
+      const y=h*(.14+i*.066+ratio*(1.18-i*.10)-.80*ratio*ratio);
+      if(ratio<1.6)rect(x,y,1,1,dark);
+    }
+  }
+  rect(pole-1,h*.07,3,h,dark);
+  for(let j=0;j<2;j++){
+    const y=h*(.14+j*.13);
+    rect(pole-10,y,21,2,dark);
+    for(const dx of [-8,-4,5,9])rect(pole+dx,y-3,1,4,dark);
+  }
+  rect(pole+2,h*.33,5,10,dark);
+  for(let x=0;x<w;x+=23){rect(x,h*.922,1,h,dark)}
+  rect(0,h*.915,w,2,dark);rect(0,h*.975,w,h,dark);
+  // Flowering branch in the foreground, clear of the moon and controls.
+  const sprig=(dx,dy,length,slope)=>{
+    const x=w-dx;
+    for(let i=0;i<length;i++){
+      const y=dy+Math.round(i*slope+Math.sin(i*.22)*1.3);
+      rect(x-i,y,2,Math.max(1,(length-i)*.08),dark);
+      if(i<4||random()<.58)continue;
+      const side=random()>.5?1:-1;
+      const ty=y+side*(4+n(5));
+      line(x-i,y,x-i-6,ty,dark);
+      for(let j=0;j<7;j++){
+        const px=x-i-6+n(9)-5,py=ty+n(7)-4;
+        rect(px,py,2+n(3),2+n(2),['#5b1935','#961d3c','#be2844','#eb495b'][n(4)]);
+        if(j%3===0)rect(px+1,py+2,2,1,'#ff9490');
+      }
+    }
+  };
+  if(w>320||login){
+    sprig(0,1,Math.min(89,w*.15),.12);
+    sprig(0,9,Math.min(42,w*.07),.46);
+  }
+}
+
+// Keep the landscape cached. Only the tiny transparent foreground moves.
+const motionPreference=matchMedia('(prefers-reduced-motion: reduce)');
+const scenes=new Map();
+let skyFrame=0, lastFrame=0;
+function drift(layer,time){
+  const c=layer.getContext('2d'), w=layer.width, h=layer.height;
+  c.clearRect(0,0,w,h);
+  c.fillStyle='#ffefd2';
+  for(let i=0;i<w/23;i++){
+    const x=Math.floor(w*((i*.618+.37)%1)), y=Math.floor(h*((i*.173+.09)%.41));
+    c.globalAlpha=Math.max(0,Math.sin(time*1.7+i*19))**6*.8;
+    c.fillRect(x-1,y,3,1);c.fillRect(x,y-1,1,3);
+  }
+  const phase=time%14;
+  if(phase<1.2){
+    for(let j=0;j<26;j++){
+      c.globalAlpha=Math.sin(Math.PI*phase/1.2)*(1-j/26)*.9;
+      c.fillRect(Math.floor(w*.71-65*phase+j),Math.floor(h*.06+24*phase-j*.37),2,1);
+    }
+  }
+  for(let i=0;i<Math.min(58,Math.ceil(w*h/3700));i++){
+    const speed=.7+i%5*.16, t=time*speed;
+    const f=(t*8/(h+14)+.382*i)%1;
+    const x=Math.round(w*(1-(i*.618+t*14/w)%1)+Math.sin(t*1.2+i)*6);
+    const y=Math.round(f*(h+14)-7+Math.sin(i+t*2)*2);
+    const tilt=Math.sin(t*2.7+i);
+    c.globalAlpha=.5+.38*Math.abs(tilt);
+    c.fillStyle=i%3?'#ff8b92':'#ff5169';
+    c.fillRect(x,y,2+i%2,1);
+    c.fillStyle=i%3?'#ffd3bf':'#ff8b86';
+    c.fillRect(x+1,y+Math.round(tilt),2,1);
+  }
+  c.globalAlpha=1;
+}
+function tickSky(now){
+  if(now-lastFrame>=1000/30-1){
+    for(const {layer,visible} of scenes.values())if(visible)drift(layer,now/1000);
+    lastFrame=now;
+  }
+  skyFrame=requestAnimationFrame(tickSky);
+}
+function syncSky(){
+  const moving=!motionPreference.matches&&!document.hidden&&[...scenes.values()].some(s=>s.visible);
+  if(moving&&!skyFrame)skyFrame=requestAnimationFrame(tickSky);
+  if(!moving&&skyFrame){cancelAnimationFrame(skyFrame);skyFrame=0}
+  if(motionPreference.matches)for(const {layer} of scenes.values())
+    layer.getContext('2d').clearRect(0,0,layer.width,layer.height);
+}
+const skyVisibility=new IntersectionObserver(entries=>{
+  for(const entry of entries)scenes.get(entry.target).visible=entry.isIntersecting;
+  syncSky();
+});
+const landscapeObserver=new ResizeObserver(entries=>{
+  for(const {target} of entries){
+    if(!target.clientWidth||!target.clientHeight)continue;
+    drawNight(target);
+    const {layer}=scenes.get(target);
+    layer.width=target.width;layer.height=target.height;
+  }
+});
+document.querySelectorAll('canvas.sky').forEach(canvas=>{
+  const layer=document.createElement('canvas');
+  layer.className='sky drift';
+  layer.setAttribute('aria-hidden','true');
+  canvas.after(layer);
+  scenes.set(canvas,{layer,visible:false});
+  landscapeObserver.observe(canvas);skyVisibility.observe(canvas);
+});
+motionPreference.addEventListener('change',syncSky);
+document.addEventListener('visibilitychange',syncSky);
