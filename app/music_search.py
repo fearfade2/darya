@@ -47,6 +47,25 @@ async def search(client, query):
         results = await client.inline_query("ShazamMusicListener_bot", query)
     tracks = []
     seen = set()
+    offsets = set()
+    # Inline pages can contain only a few usable documents among web results.
+    # Preserve earlier audio even if a subsequent page stalls.
+    try:
+        async with asyncio.timeout(6):
+            for _ in range(5):
+                collect_audio(results, tracks, seen)
+                offset = getattr(results, "next_offset", None)
+                if not offset or offset in offsets or len(tracks) >= 25 or len(offsets) == 4:
+                    break
+                offsets.add(offset)
+                results = await client.inline_query("ShazamMusicListener_bot", query, offset=offset)
+    except (TimeoutError, OSError, ValueError, errors.RPCError):
+        if not tracks:
+            raise
+    return tracks
+
+
+def collect_audio(results, tracks, seen):
     for item in results:
         if item.type != "audio" or not isinstance(
             item.message, types.BotInlineMessageMediaAuto
@@ -74,7 +93,6 @@ async def search(client, query):
         )
         if len(tracks) == 25:
             break
-    return tracks
 
 
 class MusicSearch:
@@ -117,7 +135,7 @@ class MusicSearch:
                 if text.casefold() in ("включи музыку", "включи пластинку"):
                     return
                 self.sessions[key] = (now + 90, None, 0)
-                return "Напиши название песни или исполнителя. Поищу через @ShazamMusicListener_bot. Для отмены — «отмена»."
+                return "Напиши название песни или исполнителя. Для отмены — «отмена»."
         elif session:
             _, tracks, start = session
             if text.casefold() in ("отмена", "отмени поиск", "останови поиск"):

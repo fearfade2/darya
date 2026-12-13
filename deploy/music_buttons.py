@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 SOCKET = "/run/tt-music/results.sock"
-PAGE = 6
+PAGE = 3
 
 
 def keyboard(tracks, ticket, offset=0):
@@ -29,7 +29,7 @@ def keyboard(tracks, ticket, offset=0):
     if offset:
         nav.append(cb("‹ Назад", "p" + str(offset - PAGE)))
     if offset + PAGE < len(tracks):
-        nav.append(cb("Больше треков ›", "p" + str(offset + PAGE)))
+        nav.append(cb("➕ Больше треков", "p" + str(offset + PAGE)))
     if nav:
         rows.append(nav)
     return dict(text=text, reply_markup={"inline_keyboard": rows})

@@ -651,6 +651,16 @@ class NewLife(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x.document.id for x in tracks], [5])
         self.assertIn("2:10", tracks[0].label())
 
+        class Page(list):
+            next_offset = "next"
+
+        client.inline_query = AsyncMock(side_effect=[Page([ad]), Page([result(5), result(5)])])
+        tracks = await search(client, "песня группа")
+        self.assertEqual([x.document.id for x in tracks], [5])
+        self.assertEqual(client.inline_query.await_count, 2)
+        self.assertEqual(client.inline_query.await_args.kwargs, {"offset": "next"})
+        self.assertNotIn("@", await self.rt.music_search.command(self.insert("найди музыку"), 0))
+
     async def test_music_request_skips_planner_and_sends_buttons(self):
         from app.music_search import Track
 
@@ -771,6 +781,7 @@ class NewLife(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 click(keys[0][0]["callback_data"], 99).args[0], "answerCallbackQuery"
             )
+            self.assertEqual(keys[-1][0]["text"], "➕ Больше треков")
             more = click(keys[-1][0]["callback_data"]).kwargs["reply_markup"][
                 "inline_keyboard"
             ]
