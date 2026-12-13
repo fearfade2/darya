@@ -1,0 +1,22 @@
+[Unit]
+Description=Single request to the active CC Switch API provider
+
+[Service]
+User=user
+Group=user
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/darya-codex/provider.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectControlGroups=true
+PrivateTmp=true
+PrivateDevices=true
+InaccessiblePaths=-/data/workspace -/run/instabox -/var/lib/darya-codex
+RuntimeMaxSec=880
+MemoryMax=128M
+UMask=0077

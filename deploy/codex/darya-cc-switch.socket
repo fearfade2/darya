@@ -1,0 +1,12 @@
+[Unit]
+Description=Private CC Switch model relay for the Darya worker
+
+[Socket]
+ListenStream=/var/lib/darya-cc-switch.sock
+SocketUser=darya-codex
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

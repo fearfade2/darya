@@ -1,5 +1,6 @@
 """One private socket, one disposable checkout, one explicitly addressed Codex thread."""
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -72,12 +73,62 @@ def changes(work, before):
     return changed
 
 
-async def turn(work, thread, prompt):
+RELAY = '/var/lib/darya-cc-switch.sock'
+
+
+async def active_profile():
+    reader, writer = await asyncio.open_unix_connection(RELAY)
+    try:
+        writer.write(b'GET /profile HTTP/1.0\r\nHost: localhost\r\n\r\n')
+        await writer.drain()
+        header = await reader.readuntil(b'\r\n\r\n')
+        if not header.startswith(b'HTTP/1.0 200 '):
+            raise ConnectionError
+        return json.loads(await reader.read())
+    finally:
+        writer.close()
+
+
+async def proxy(client, local):
+    async def pump(src, dst):
+        while data := await src.read(65536):
+            dst.write(data)
+            await dst.drain()
+
+    upstream = None
+    try:
+        remote, upstream = await asyncio.open_unix_connection(RELAY)
+        tasks = [asyncio.create_task(pump(client, upstream)), asyncio.create_task(pump(remote, local))]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        if upstream:
+            upstream.close()
+        local.close()
+
+
+def provider_args(info, port):
+    base = f'http://127.0.0.1:{port}/{info["tag"]}/v1'
+    options = [
+        'model_provider="daryacc"',
+        'model_providers.daryacc={name="CC Switch",base_url="' + base +
+        '",wire_api="responses",requires_openai_auth=false,request_max_retries=0,stream_max_retries=0,stream_idle_timeout_ms=300000}',
+        'mcp_servers.instabox.enabled=false', 'features.apps=false', 'features.plugins=false',
+        'features.multi_agent=false', 'features.goals=false','analytics.enabled=false',
+        'web_search="disabled"', 'approval_policy="never"']
+    return ['-m', info['model']] + [arg for option in options for arg in ('-c',option)]
+
+
+async def turn(work, thread, prompt, info, port, home):
     args = ['codex', 'exec', '--skip-git-repo-check', '--sandbox', 'workspace-write',
-            '--ignore-user-config', '--json', '-c', 'approval_policy="never"']
+            '--ignore-user-config', '--json', *provider_args(info, port)]
     if thread:
         args += ['resume', thread]
-    env = dict(os.environ, PATH=str(SOURCE / '.venv/bin') + ':' + os.environ['PATH'])
+    env = dict(HOME=str(home), CODEX_HOME=str(home), LANG='C.UTF-8', PATH=str(SOURCE / '.venv/bin') + ':' + os.environ['PATH'])
     proc = await asyncio.create_subprocess_exec(*args, '-', cwd=work, env=env, start_new_session=True,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         limit=4_000_000)
@@ -120,13 +171,19 @@ async def session():
     await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
     if await asyncio.wait_for(reader.readline(), 10) != b'OPEN\n':
         return
-    if not (Path.home() / '.codex/auth.json').is_file():
-        respond(error='login')
+    try:
+        info = await asyncio.wait_for(active_profile(), 8)
+    except Exception:
+        respond(error='provider')
         return
-    with tempfile.TemporaryDirectory(prefix='darya-') as tmp:
+    async with contextlib.AsyncExitStack() as stack:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='darya-'))
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='session-', dir=Path.home())))
+        server = await stack.enter_async_context(await asyncio.start_server(proxy, '127.0.0.1', 0))
+        port = server.sockets[0].getsockname()[1]
         work = Path(tmp)
         before = checkout(work)
-        respond(ready=True)
+        respond(ready=True, model=info['model'])
         thread = None
         while line := await asyncio.wait_for(reader.readline(), 1900):
             prompt = json.loads(line)
@@ -134,7 +191,7 @@ async def session():
                 return
             # Closing the connection aborts a running job, including on Telegram logout.
             closed = asyncio.create_task(reader.read(1))
-            task = asyncio.create_task(turn(work, thread, prompt))
+            task = asyncio.create_task(turn(work, thread, prompt, info, port, home))
             try:
                 done, _ = await asyncio.wait({task, closed}, timeout=900, return_when=asyncio.FIRST_COMPLETED)
                 if closed in done or task not in done:

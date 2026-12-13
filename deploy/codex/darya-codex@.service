@@ -16,6 +16,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
+PrivateNetwork=true
 ProtectControlGroups=true
 ProtectProc=invisible
 NoNewPrivileges=true
