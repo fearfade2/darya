@@ -93,6 +93,7 @@ class Settings(BaseModel):
     group_mentions_enabled: bool | None = None
     group_replies_enabled: bool | None = None
     group_auto_reply_enabled: bool | None = None
+    group_public_requests_enabled: bool | None = None
     stickers_enabled: bool | None = None
     gifs_enabled: bool | None = None
     collect_telegram_media: bool | None = None

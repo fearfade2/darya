@@ -90,8 +90,10 @@
             <label class="rule-toggle"><span><strong>Смотреть фото</strong><small>Фото из Telegram и изображения, отправленные файлом</small></span><input id="vision-enabled" type="checkbox" role="switch"></label>
             <label>Модель для распознавания фото<input id="vision-model" list="ai-models" placeholder="Та же, что для общения"><span class="hint">Рассматривает присланные изображения</span></label>
           </div><p id="vision-test-state" class="behavior-note" role="status">Нажми «Проверить фото», чтобы проверить сохранённое подключение</p></div>
-          <div class="panel behavior-panel"><div class="panel-heading"><div><h2>Когда её зовут в группе</h2><p>Откликается на имя, упоминание аккаунта и ответы на её сообщения</p></div></div><div class="rules-grid behavior-fields">
-            <label class="rule-toggle"><span><strong>Общаться в группах</strong><small>Группа появится в диалогах, когда Дарью позовут</small></span><input id="group-enabled" type="checkbox" role="switch"></label>
+          <div class="panel behavior-panel"><div class="panel-heading"><div><h2>Ответы в группах</h2><p>Дарья различает участников и темы форума</p></div></div><div class="rules-grid behavior-fields">
+            <label class="rule-toggle"><span><strong>Общаться в группах</strong><small>Общий переключатель для прямых обращений и ответов в беседе</small></span><input id="group-enabled" type="checkbox" role="switch"></label>
+            <label class="rule-toggle"><span><strong>Отвечать на общие вопросы</strong><small>Также на просьбы о помощи и благодарности администрации без упоминания Дарьи</small></span><input id="group-public-requests-enabled" type="checkbox" role="switch"></label>
+            <label class="rule-toggle"><span><strong>Вступать в другие разговоры</strong><small>Дарья сама решает по контексту, когда уместно присоединиться</small></span><input id="group-auto-reply-enabled" type="checkbox" role="switch"></label>
             <label class="wide-field">Имена через запятую<input id="group-aliases" maxlength="500" required><span class="hint">Например: Дарья, Даша, Дашка, Дашенька</span></label>
           </div></div>
         </form>

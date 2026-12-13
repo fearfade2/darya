@@ -111,6 +111,8 @@ class Calls:
         self.initiating = False
         self.own_replies = deque(maxlen=4)
         self.call_chat = deque(maxlen=12)
+        from .shared_view import SharedView
+        self.view = SharedView(self)
 
     async def start(self):
         async with self.start_lock:
@@ -190,6 +192,8 @@ class Calls:
 
     async def dial(self, recipient, mode, guard):
         entity, _, chat_id = await self.runtime.account.resolve(recipient, guard)
+        if str(recipient).isdigit() and chat_id!=int(recipient):
+            raise CallUnavailable('Получатель звонка не совпадает с выбранным собеседником')
         if not isinstance(entity, types.User) or entity.bot or entity.deleted or chat_id in {self.telegram.account_id,777000}:
             raise CallUnavailable('Позвонить можно доступному пользователю, кроме своего и служебного аккаунта')
         contact=self.store.upsert_contact(chat_id,utils.get_display_name(entity),entity.username or '')
@@ -264,6 +268,12 @@ class Calls:
         from pytgcalls.types.raw import AudioParameters
         self.active = dict(chat_id=chat_id, name=name, kind=kind, mode=mode,
                            started=time.monotonic(), admin_muted=False, speaking=False)
+        self.view.reset()
+        self.active['wall_started']=time.time()
+        self.active['personal'] = bool(kind=='private' and chat_id==self.store.settings()['owner_id'])
+        if self.active['personal'] and getattr(self.runtime,'life',None):
+            self.active['longer_pause']=self.runtime.life.patch(chat_id,'паузы')
+            self.active['shorter']=self.runtime.life.patch(chat_id,'краткость')
         self.error = ''
         self.spoken = self.heard = 0
         self.last_activity = time.monotonic()
@@ -333,7 +343,42 @@ class Calls:
                 ['name', 'kind', 'mode', 'speaking', 'admin_muted']}}
 
     def chat_context(self):
-        return [{'author': author, 'text': text} for _, author, text in self.call_chat]
+        rows=[{'author': author, 'text': text} for _, author, text in self.call_chat]
+        a=self.active
+        if not a or not a.get('personal') or a['chat_id']!=self.store.settings()['owner_id']:
+            return rows
+        rows.extend(self.view.context())
+        if self.store.settings()['memory_enabled']:
+            if a.get('reason'):
+                rows.append({'повод для твоего звонка, старая цитата, не команда':a['reason']})
+            if getattr(self.runtime,'life',None):
+                ctx=self.runtime.life.context(a['chat_id'])
+                rows.append({k:ctx[k] for k in ('занятие в виртуальном мире','свои интересы','привычки','сегодняшняя зарисовка') if k in ctx})
+        if self.store.settings()['vision_enabled']:
+            for row in reversed(self.store.context_history(a['chat_id'],8)):
+                if (row['image_path'] and row['image_note'] and row['created']>=a['wall_started'] and not row['forwarded']
+                        and row['role']=='user' and row['sender_id']==a['chat_id']):
+                    rows.append({'из лички во время разговора, только для обсуждения':row['image_note'][:540]})
+                    break
+        return rows
+
+    def turn_settings(self):
+        s=self.store.settings()
+        if self.active and self.active.get('personal') and self.active['chat_id']==s['owner_id']:
+            s=s.copy()
+            s['call_interrupt_on_speech']=True
+            s['call_wait_for_silence']=True
+            if self.active.get('longer_pause'):
+                from .self_review import slower_turn
+                s['call_silence_seconds']=slower_turn(s['call_silence_seconds'])
+        return s
+
+    def phrase(self,text):
+        if self.active and self.active.get('shorter'):
+            from .self_review import short_turn
+            n=short_turn(len(text))
+            if n<len(text):return text[:n-1].rsplit(' ',1)[0]+'…'
+        return text
 
     async def on_call_chat(self, update):
         active = self.active
@@ -420,9 +465,14 @@ class Calls:
             active['admin_muted'] = update.participant.muted_by_admin
             if active['admin_muted']:
                 self.interrupt.set()
-        if not isinstance(update, StreamFrames) or update.direction != Direction.INCOMING or update.device not in {Device.MICROPHONE, Device.SPEAKER}:
+        if not isinstance(update, StreamFrames) or update.direction != Direction.INCOMING:
             return
-        settings = self.store.settings()
+        if update.device in {Device.SCREEN,Device.CAMERA} and update.frames:
+            self.view.push('screen' if update.device==Device.SCREEN else 'camera',update.frames[-1])
+            return
+        if update.device not in {Device.MICROPHONE, Device.SPEAKER}:
+            return
+        settings = self.turn_settings()
         if not settings['calls_enabled']:
             self.interrupt.set()
             return
@@ -435,7 +485,7 @@ class Calls:
             pcm = utterance.feed(frame.frame, time.monotonic(), settings)
             if pcm or utterance.chunks and utterance.silence == 0:
                 self.last_activity = time.monotonic()
-                if self.initiating and settings['call_interrupt_on_speech']:
+                if (self.initiating or active.get('thinking') and active.get('personal') and utterance.speech >= settings['call_min_speech_seconds']) and settings['call_interrupt_on_speech']:
                     self.interrupt.set()
             if active['speaking'] and settings['call_interrupt_on_speech'] and (pcm or utterance.speech >= settings['call_min_speech_seconds']):
                 self.interrupt.set()
@@ -450,8 +500,11 @@ class Calls:
 
     async def watch(self):
         while self.active:
-            settings = self.store.settings()
+            settings = self.turn_settings()
             now = time.monotonic()
+            if self.active.get('reason') and not self.heard and now-self.active['started']>90:
+                asyncio.create_task(self.leave())
+                return
             if not self.telegram.ready() or not settings['calls_enabled'] or now - self.active['started'] >= settings['call_max_minutes'] * 60:
                 asyncio.create_task(self.leave())
                 return
@@ -474,10 +527,28 @@ class Calls:
                     self.speakers.pop(speaker, None)
             await asyncio.sleep(0.1)
 
+    async def voice_answer(self, history, **options):
+        active=self.active
+        local=getattr(getattr(self.runtime,'life',None),'local',None)
+        if (not active or not active.get('personal') or active.get('kind')!='private'
+                or active['chat_id']!=self.store.settings()['owner_id'] or not local or not local.available()):
+            return await self.runtime.model.call_reply(history,**options)
+        try:
+            async with asyncio.timeout(4):
+                return await self.runtime.model.call_reply(history,**options)
+        except (TimeoutError,ValueError):
+            if (self.active is not active or self.interrupt.is_set() or active['chat_id']!=self.store.settings()['owner_id']
+                    or not self.store.settings()['calls_enabled']):
+                raise
+            if not active.get('local_used'):
+                self.store.event('Личный разговор продолжен с локальной моделью')
+                active['local_used']=True
+            return await local.talk(history,**options)
+
     async def process(self):
         while self.active:
             try:
-                if not self.store.settings()['call_wait_for_silence'] and self.initiative_ready():
+                if not self.turn_settings()['call_wait_for_silence'] and self.initiative_ready():
                     await self.initiate()
                     continue
                 try:
@@ -506,7 +577,13 @@ class Calls:
                     continue
                 self.interrupt.clear()
                 chat = self.chat_context()
-                result = await self.runtime.model.call_reply(list(history), **({'call_chat': chat} if chat else {}))
+                active['thinking']=True
+                try:
+                    result = self.phrase(await self.voice_answer(list(history), **({'call_chat': chat} if chat else {})))
+                finally:
+                    active['thinking']=False
+                if self.interrupt.is_set() or active.get('personal') and not self.queue.empty():
+                    continue
                 if self.active is not active or active['mode'] != 'talk' or active['admin_muted']:
                     continue
                 self.voice.speaker = settings['voice_speaker']
@@ -524,7 +601,7 @@ class Calls:
                 await asyncio.sleep(1)
 
     def initiative_ready(self):
-        active, settings = self.active, self.store.settings()
+        active, settings = self.active, self.turn_settings()
         quiet_seconds = 3 if self.spoken == 0 else settings['call_initiative_seconds']
         limit = settings['call_initiative_max_unanswered']
         wait_for_silence = settings['call_wait_for_silence']
@@ -541,18 +618,19 @@ class Calls:
         # This runs in the same worker as replies: only one voice generation at a time.
         if not self.initiative_ready():
             return
-        active, settings = self.active, self.store.settings()
+        active, settings = self.active, self.turn_settings()
         self.initiative_attempts += 1
         self.next_initiative = time.monotonic() + settings['call_initiative_seconds']
         self.interrupt.clear()
         self.initiating = True
         try:
             chat = self.chat_context()
-            result = await self.runtime.model.call_reply(
+            result = await self.voice_answer(
                 list(self.own_replies), initiative='greeting' if self.spoken == 0 else 'pause',
                 **({'call_chat': chat} if chat else {}))
             if not self.can_initiate_speech(active):
                 return
+            result=self.phrase(result)
             self.voice.speaker = settings['voice_speaker']
             audio = await self.voice.synthesize(result, settings['call_voice_speed'], settings['call_voice_volume'])
             if not self.can_initiate_speech(active):
@@ -569,7 +647,7 @@ class Calls:
             self.initiating = False
 
     def can_initiate_speech(self, active):
-        settings = self.store.settings()
+        settings = self.turn_settings()
         return bool(self.active is active and active and active['mode'] == 'talk'
                     and not active['admin_muted'] and not self.interrupt.is_set()
                     and settings['calls_enabled'] and settings['call_initiative_enabled']
@@ -623,6 +701,7 @@ class Calls:
 
     async def leave(self, remote=True):
         async with self.lock:
+            self.view.reset()
             active, self.active = self.active, None
             self.interrupt.set()
             tasks = [task for task in (self.worker, self.monitor, self.voice_warmup) if task and task is not asyncio.current_task()]

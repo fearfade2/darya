@@ -32,7 +32,7 @@ VOICE_PERSONA = """Ты Дарья, Даша — совершеннолетня�
 
 DEFAULTS = dict(persona=PERSONA, voice_persona=VOICE_PERSONA, enabled=False, proactive_enabled=True,
                 proactive_hours=24, quiet_start=23, quiet_end=9,
-                timezone="Europe/Simferopol", hourly_limit=0, daily_contact_limit=0,
+                timezone="Etc/GMT-3", hourly_limit=0, daily_contact_limit=0,
                 min_interval=10, ai_base_url="https://api.deepseek.com/v1",
                 ai_model="deepseek-chat", temperature=0.8, ai_models=[], ai_checked=0,
                 ai_fallback_enabled=True, ai_fallbacks=[],
@@ -60,7 +60,7 @@ DEFAULTS.update(typing_enabled=True, read_receipts_enabled=True, typing_min_seco
                 history_messages=24, reply_max_tokens=700, reply_max_chars=4000,
                 split_max_parts=3, split_max_chars=1800, reply_instructions="", memory_enabled=True,
                 group_names_enabled=True, group_mentions_enabled=True, group_replies_enabled=True,
-                group_auto_reply_enabled=True)
+                group_auto_reply_enabled=True, group_public_requests_enabled=False)
 
 DEFAULTS.update(self_protection_enabled=True, voice_speaker='xenia', voice_messages_enabled=True, voice_message_speed=1.0, voice_message_volume=1.0,
                 voice_message_max_chars=600, calls_enabled=True, call_mode='listen', call_language='ru', call_voice_speed=1.0,
@@ -277,10 +277,6 @@ class Store:
         CREATE TABLE IF NOT EXISTS custom_settings (
           name TEXT PRIMARY KEY, value TEXT NOT NULL, instruction TEXT NOT NULL,
           scope TEXT NOT NULL DEFAULT 'all', created REAL NOT NULL, updated REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS pending_replies (
-          contact_id INTEGER PRIMARY KEY REFERENCES contacts(id), telegram_id INTEGER NOT NULL,
-          first_message_id INTEGER NOT NULL, due REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-          status TEXT NOT NULL DEFAULT 'pending', error TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS cloud_fetches (
           job_id INTEGER NOT NULL REFERENCES jobs(id), url TEXT NOT NULL,
           snapshot_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
@@ -339,6 +335,7 @@ class Store:
           status TEXT NOT NULL DEFAULT 'planned', result TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
           created REAL NOT NULL, dispatched REAL NOT NULL DEFAULT 0, UNIQUE(run_id,position));
         """)
+        self.ensure_reply_queue()
         self.add_columns('direct_requests', {'queue_ms':'REAL', 'model_ms':'REAL', 'reserve_ms':'REAL', 'telegram_ms':'REAL'})
         self.add_columns("contacts", {"gift_allowed": "INTEGER DEFAULT 0", "gift_next": "REAL DEFAULT 0",
                          "birthday": "TEXT DEFAULT ''", "notes": "TEXT DEFAULT ''",
@@ -409,6 +406,26 @@ class Store:
 
     def close(self):
         self.db.close()
+
+    def ensure_reply_queue(self):
+        # A group can have several unprocessed replies from different authors/topics.
+        # Keep the one-current-reply constraint for private conversations.
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            columns = self.rows('PRAGMA table_info(pending_replies)')
+            migrate = any(row['name'] == 'telegram_id' and not row['pk'] for row in columns)
+            if migrate:
+                self.db.execute('ALTER TABLE pending_replies RENAME TO old_pending_replies')
+            self.db.execute("""CREATE TABLE IF NOT EXISTS pending_replies (
+                contact_id INTEGER NOT NULL REFERENCES contacts(id), telegram_id INTEGER NOT NULL,
+                first_message_id INTEGER NOT NULL, due REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending', error TEXT DEFAULT '',
+                public_request INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(contact_id, telegram_id))""")
+            if migrate:
+                fields = 'contact_id,telegram_id,first_message_id,due,attempts,status,error'
+                self.db.execute(f'INSERT INTO pending_replies ({fields}) SELECT {fields} FROM old_pending_replies')
+                self.db.execute('DROP TABLE old_pending_replies')
+            self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS private_reply ON pending_replies(contact_id) WHERE contact_id>0')
 
     def add_columns(self, table, fields):
         existing = {row["name"] for row in self.rows("PRAGMA table_info(" + table + ")")}
@@ -484,8 +501,13 @@ class Store:
             if cursor.rowcount:
                 self.db.execute("UPDATE contacts SET last_activity=? WHERE id=?", (now, contact_id))
                 if self.contact(contact_id)['kind'] == 'group' and type(telegram_id) is int:
+                    # A received forum header is authoritative even when its quote
+                    # refers to a message in a different topic (including General).
+                    known = self.rows('SELECT topic_id FROM group_messages WHERE chat_id=? AND telegram_id=? AND generation=?',
+                                      (contact_id, telegram_id, self.dialog_scope(contact_id, 0)[2]))
+                    topic = known[0]['topic_id'] if known else self.group_topic(contact_id, reply_to_telegram_id)
                     self.group_message(contact_id, telegram_id, text, sender_id=sender_id, sender_name=sender_name,
-                                       reply_to=reply_to_telegram_id, topic_id=self.group_topic(contact_id,reply_to_telegram_id),
+                                       reply_to=reply_to_telegram_id, topic_id=topic,
                                        outgoing=role=='assistant', forwarded=forwarded, created=now)
                 return cursor.lastrowid
         return None

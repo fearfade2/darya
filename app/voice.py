@@ -134,6 +134,12 @@ class VoiceEngine:
                 for piece in pieces:
                     data = self.tts.apply_tts(text=piece.strip(),speaker=self.speaker,sample_rate=48000,
                                              put_accent=True,put_yo=True).numpy()
+                    if arrays:
+                        pause = 0.24 if previous.endswith(('?', '!', '…')) else 0.15 if previous.endswith('.') else 0.055
+                        samples = round(48000 * pause)
+                        arrays.append(np.zeros(samples,dtype=np.float32))
+                        samples_used += samples
+                    previous = piece.strip()
                     arrays.append(data)
                     samples_used += len(data)
                     if samples_used >= 48000 * max_seconds * speed:

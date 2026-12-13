@@ -25,3 +25,6 @@ first-login.txt
 *.tar.gz
 *.log
 .~lock.*#
+
+local-voice/
+*.gguf

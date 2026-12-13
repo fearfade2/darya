@@ -134,6 +134,7 @@ class FetchRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_runtime_resumes_job_at_start_and_persists_original_parameters(self):
         rt=Runtime(self.store)
         rt.telegram.start=AsyncMock();rt.loop=AsyncMock();rt.telegram.ready=lambda:False
+        rt.monitor_chat_connection = AsyncMock()
         rt.websites.cloud.fetch=AsyncMock(return_value={'page_html':HTML,'final_url':URL})
         try:
             with patch('app.websites.validate_public_url',new=AsyncMock()):

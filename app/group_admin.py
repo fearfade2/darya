@@ -1508,7 +1508,11 @@ class GroupAdmin:
         elif action in {'approve_join','decline_join'}:await send(functions.messages.HideChatJoinRequestRequest(chat,user,approved=action=='approve_join'))
         elif action == 'join_requests':await send(functions.channels.ToggleJoinRequestRequest(chat,op.enabled))
         elif action == 'history_visible':await send(functions.channels.TogglePreHistoryHiddenRequest(chat,not op.enabled))
-        elif action == 'forum':await send(functions.channels.ToggleForumRequest(chat,op.enabled,tabs=False))
+        elif action == 'forum':
+            toggle = functions.channels.ToggleForumRequest
+            parameters = inspect.signature(toggle).parameters
+            layout = {key: False for key in ('tabs', 'sidebar') if key in parameters}
+            await send(toggle(chat, op.enabled, **layout))
         elif action == 'create_topic':await send(functions.messages.CreateForumTopicRequest(chat,op.text))
         elif action.endswith('_topic'):
             topic=op.topic_id or topic_id

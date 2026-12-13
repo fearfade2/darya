@@ -323,6 +323,7 @@ class ReplyPresenceTests(unittest.IsolatedAsyncioTestCase):
         self.store.execute("INSERT INTO pending_replies(contact_id,telegram_id,first_message_id,due) VALUES (10,11,1,0)")
         self.rt.telegram.start = AsyncMock()
         self.rt.loop = AsyncMock()
+        self.rt.monitor_chat_connection = AsyncMock()
         await self.rt.start()
         await self.finish()
         self.rt.telegram.send.assert_awaited_once()

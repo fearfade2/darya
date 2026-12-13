@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from telethon import errors
 
-from .ai import Model, ModelUnavailable
+from .ai import Model, ModelUnavailable, ModelConnectionError
 from .brightdata import CloudUnavailable,CloudPending
 from .avito import filters_from_url, validate_filters
 from .dialogs import current_dialog, direct_model_request
@@ -142,6 +142,11 @@ class Runtime:
         from .publications import Publications
         self.research = WebResearch(self)
         self.publications = Publications(self)
+        from .life import Life
+        self.life = Life(self)
+        self.model.life = self.life
+        from .music_search import MusicSearch
+        self.music_search = MusicSearch()
 
     def spawn(self, coroutine):
         from .control import group_request
@@ -153,14 +158,20 @@ class Runtime:
         return task
 
     async def start(self):
+        # Older versions recorded a second dispatch for an optional sticker after
+        # the text was already delivered. Trust a saved outgoing reply, never resend it.
+        self.store.execute("""UPDATE direct_requests AS d SET stage='Ответ отправлен'
+            WHERE stage IN ('Отправка в Telegram','Обработка прервана перезапуском')
+            AND EXISTS (SELECT 1 FROM messages m WHERE m.contact_id=d.chat_id
+                AND m.reply_to_telegram_id=d.batch_id AND m.role='assistant' AND m.telegram_id IS NOT NULL)""")
         self.store.execute("UPDATE direct_requests SET stage=?,updated=? WHERE stage IN (?,?,?,?)",
                            ('Обработка прервана перезапуском', time.time(), 'В очереди', 'Решается, нужен ли ответ',
                             'Ожидание модели', 'Отправка в Telegram'))
         self.startup = self.spawn(self.start_telegram())
         self.scheduler = self.spawn(self.loop())
         self.spawn(self.monitor_chat_connection())
-        for row in self.store.rows("SELECT contact_id FROM pending_replies WHERE status='pending'"):
-            self.start_reply_retry(row["contact_id"])
+        for row in self.store.rows("SELECT contact_id,telegram_id FROM pending_replies WHERE status='pending'"):
+            self.start_reply_retry(row["contact_id"], row["telegram_id"])
         for row in self.store.rows("SELECT * FROM jobs WHERE provider='brightdata' AND status='pending'"):
             try:
                 parameters = json.loads(row['request_details'] or row['details'])
@@ -452,7 +463,7 @@ class Runtime:
         if self.store.dialog_blocked(contact_id):
             raise ValueError('Собеседник заблокирован; сначала разблокируй его')
 
-    def receive(self, contact_id, text, telegram_id, *, group_direct=False, **metadata):
+    def receive(self, contact_id, text, telegram_id, *, group_direct=False, group_public=False, **metadata):
         if self.store.dialog_blocked(contact_id):
             if group_direct:
                 self.store.direct_request(contact_id, telegram_id, 'Чат заблокирован')
@@ -484,6 +495,7 @@ class Runtime:
                 self.store.execute("UPDATE direct_requests SET batch_id=?,stage=?,updated=? WHERE chat_id=? AND batch_id=?",
                                    (telegram_id, 'В очереди', time.time(), contact_id, old['telegram_id']))
             self.group_pending[key] = dict(telegram_id=telegram_id,first_message_id=first,
+                                          public=bool(group_public or old and old.get('public') and first == old['first_message_id']),
                                           direct=bool(group_direct or old and old.get('direct') and first == old['first_message_id']))
             if key in self.group_incoming:
                 self.group_incoming[key]['updated'] = time.monotonic()
@@ -552,12 +564,13 @@ class Runtime:
         if task and not task.done():
             task.cancel()
 
-    def start_reply_retry(self, contact_id):
-        previous = self.reply_retries.get(contact_id)
+    def start_reply_retry(self, contact_id, telegram_id=None):
+        key = (contact_id, telegram_id) if contact_id < 0 else contact_id
+        previous = self.reply_retries.get(key)
         if previous and not previous.done() and not previous.cancelling():
             return previous
-        task = self.spawn(self.retry_reply_worker(contact_id))
-        self.reply_retries[contact_id] = task
+        task = self.spawn(self.retry_reply_worker(contact_id, key))
+        self.reply_retries[key] = task
         return task
 
     def defer_reply(self, contact_id, telegram_id, first_message_id, error):
@@ -565,31 +578,47 @@ class Runtime:
         attempts = (rows[0]["attempts"] if rows else 0) + 1
         status = 'pending' if attempts < 5 else 'failed'
         due = time.time() + max(error.retry_after,min(120,error.retry_after * 2 ** min(attempts-1,3)))
-        self.store.execute("INSERT INTO pending_replies(contact_id,telegram_id,first_message_id,due,attempts,status,error) VALUES (?,?,?,?,?,?,?) ON CONFLICT(contact_id) DO UPDATE SET telegram_id=excluded.telegram_id,first_message_id=excluded.first_message_id,due=excluded.due,attempts=excluded.attempts,status=excluded.status,error=excluded.error",
+        self.store.execute("INSERT INTO pending_replies(contact_id,telegram_id,first_message_id,due,attempts,status,error) VALUES (?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET telegram_id=excluded.telegram_id,first_message_id=excluded.first_message_id,due=excluded.due,attempts=excluded.attempts,status=excluded.status,error=excluded.error",
             (contact_id,telegram_id,first_message_id,due,attempts,status,str(error)[:240]))
         if status == 'pending':
-            self.start_reply_retry(contact_id)
+            self.start_reply_retry(contact_id, telegram_id)
         return status == 'pending'
 
-    async def retry_reply_worker(self, contact_id):
+    async def retry_reply_worker(self, contact_id, key):
         held_presence = False
         try:
             while True:
-                rows = self.store.rows("SELECT * FROM pending_replies WHERE contact_id=? AND status='pending'",(contact_id,))
+                if contact_id < 0:
+                    rows = self.store.rows("SELECT * FROM pending_replies WHERE contact_id=? AND telegram_id=? AND status='pending'", key)
+                else:
+                    rows = self.store.rows("SELECT * FROM pending_replies WHERE contact_id=? AND status='pending'",(contact_id,))
                 if not rows:
                     return
                 row = rows[0]
                 settings = self.store.settings()
                 owner = controller_request(self.store,contact_id,row["telegram_id"])
-                if (not settings["enabled"] or not self.store.contact(contact_id)["enabled"]) and not owner:
-                    self.store.execute("UPDATE pending_replies SET status='failed',error='Ответы отключены' WHERE contact_id=?",(contact_id,))
+                if (not settings["enabled"] or not self.store.contact(contact_id)["enabled"]
+                        or contact_id < 0 and not settings['group_enabled']
+                        or row['public_request'] and not settings['group_public_requests_enabled']) and not owner:
+                    self.store.execute("UPDATE pending_replies SET status='failed',error='Ответы отключены' WHERE contact_id=? AND telegram_id=?",
+                                       (contact_id, row['telegram_id']))
+                    self.store.direct_stage(contact_id, row['telegram_id'], 'Ответы отключены')
                     return
                 if not self.telegram.ready():
                     await asyncio.sleep(1)
                     continue
-                if settings["online_during_reply"] and not held_presence:
+                if settings["online_during_reply"] and not held_presence and contact_id > 0:
                     held_presence = await self.telegram.begin_reply_presence(activate=False)
                 await asyncio.sleep(max(0,row["due"]-time.time()))
+                if contact_id < 0:
+                    if not self.telegram.ready():
+                        continue
+                    source = self.store.rows("SELECT * FROM messages WHERE contact_id=? AND telegram_id=? AND role='user'", key)
+                    if (not source or not self.store.context_record_active(source[0])
+                            or time.time() - source[0]['created'] > 300):
+                        self.store.execute("DELETE FROM pending_replies WHERE contact_id=? AND telegram_id=? AND status='pending'", key)
+                        self.store.direct_stage(*key, 'Повтор отменён · обращение устарело')
+                        return
                 claimed = self.store.execute("UPDATE pending_replies SET status='running' WHERE contact_id=? AND telegram_id=? AND status='pending'",(contact_id,row["telegram_id"]))
                 if not claimed.rowcount:
                     return
@@ -604,8 +633,8 @@ class Runtime:
                     await self.telegram.end_reply_presence()
                 except Exception:
                     pass
-            if self.reply_retries.get(contact_id) is asyncio.current_task():
-                self.reply_retries.pop(contact_id,None)
+            if self.reply_retries.get(key) is asyncio.current_task():
+                self.reply_retries.pop(key,None)
 
     async def retry_reply(self, contact_id, telegram_id):
         contact = self.store.contact(contact_id)
@@ -623,7 +652,7 @@ class Runtime:
         if pending and pending[0]["status"] in {'uncertain','dispatch'}:
             raise ValueError("Доставка предыдущего ответа не подтверждена; автоматически не повторяю")
         if not pending or pending[0]["status"] not in {'pending','running'}:
-            self.store.execute("INSERT INTO pending_replies(contact_id,telegram_id,first_message_id,due) VALUES (?,?,?,?) ON CONFLICT(contact_id) DO UPDATE SET telegram_id=excluded.telegram_id,first_message_id=excluded.first_message_id,due=excluded.due,attempts=0,status='pending',error=''",
+            self.store.execute("INSERT INTO pending_replies(contact_id,telegram_id,first_message_id,due) VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET telegram_id=excluded.telegram_id,first_message_id=excluded.first_message_id,due=excluded.due,attempts=0,status='pending',error=''",
                 (contact_id,telegram_id,original["id"],time.time()))
             self.pending_batches[contact_id] = dict(telegram_id=telegram_id,first_message_id=original["id"])
         self.start_reply_retry(contact_id)
@@ -721,8 +750,13 @@ class Runtime:
                 request_start = batch["first_message_id"]
             contact = self.store.contact(contact_id)
             traced = bool(group_batch and group_batch['direct'])
+            public = bool(group_batch and group_batch.get('public') and not group_batch['direct'])
             if retrying and contact['kind'] == 'group':
                 traced = bool(self.store.rows("SELECT 1 FROM direct_requests WHERE chat_id=? AND batch_id=? LIMIT 1", (contact_id, telegram_id)))
+                public = bool(self.store.rows("SELECT 1 FROM pending_replies WHERE contact_id=? AND telegram_id=? AND public_request=1",
+                                              (contact_id, telegram_id)))
+                if public and not settings['group_public_requests_enabled']:
+                    return
             if traced:
                 self.store.execute("UPDATE direct_requests SET queue_ms=MAX(0,(?-received)*1000) WHERE chat_id=? AND batch_id=? AND queue_ms IS NULL",
                                    (time.time(), contact_id, telegram_id))
@@ -761,8 +795,13 @@ class Runtime:
             def before_dispatch():
                 if state["superseded"] or not self.store.scope_active(scope):
                     raise asyncio.CancelledError()
+                if contact['kind'] == 'group':
+                    active = self.store.settings()
+                    if not active['group_enabled'] or public and not active['group_public_requests_enabled']:
+                        raise ValueError('Ответы в группе отключены')
                 state["phase"] = "dispatch"
-                stage('Отправка в Telegram')
+                if not state['parts_sent']:
+                    stage('Отправка в Telegram')
                 self.store.execute("UPDATE pending_replies SET status='dispatch' WHERE contact_id=? AND telegram_id=?",(contact_id,telegram_id))
             try:
                 if not self.store.scope_active(scope):
@@ -771,7 +810,7 @@ class Runtime:
                 if group_key:
                     stage('Решается, нужен ли ответ')
                     if not await self.group_conversation.should_join(contact_id,group_key[1],telegram_id,
-                            first_message_id=state['first_message_id'],direct=group_batch['direct']):
+                            first_message_id=state['first_message_id'],direct=group_batch['direct'],public=public):
                         reacted = (self.store.settings()['group_auto_reply_enabled']
                                    and await self.maybe_react(contact_id, latest[0] if latest else None, state))
                         stage('Поставила реакцию' if reacted else 'По правилам участия ответ пропущен')
@@ -780,16 +819,16 @@ class Runtime:
                         raise asyncio.CancelledError()
                     self.telegram.schedule_reply_typing(contact_id,telegram_id,owner=owner)
                 if contact['kind'] == 'group' and telegram_id and not proactive:
-                    pending = self.store.rows('SELECT telegram_id,status FROM pending_replies WHERE contact_id=?',
-                                              (contact_id,))
-                    if pending and pending[0]['telegram_id'] == telegram_id and pending[0]['status'] in {'dispatch','uncertain'}:
+                    pending = self.store.rows('SELECT status FROM pending_replies WHERE contact_id=? AND telegram_id=?',
+                                              (contact_id,telegram_id))
+                    if pending and pending[0]['status'] in {'dispatch','uncertain'}:
                         stage('Повтор остановлен · предыдущая доставка не подтверждена')
                         return
-                    self.store.execute("INSERT INTO pending_replies(contact_id,telegram_id,first_message_id,due,status) "
-                        "VALUES (?,?,?,?,'running') ON CONFLICT(contact_id) DO UPDATE SET "
-                        "attempts=CASE WHEN pending_replies.telegram_id=excluded.telegram_id THEN pending_replies.attempts ELSE 0 END,"
-                        "telegram_id=excluded.telegram_id,first_message_id=excluded.first_message_id,due=excluded.due,status='running',error=''",
-                        (contact_id,telegram_id,state['first_message_id'],time.time()))
+                    self.store.execute("DELETE FROM pending_replies WHERE contact_id=? AND status='failed'", (contact_id,))
+                    self.store.execute("INSERT INTO pending_replies(contact_id,telegram_id,first_message_id,due,status,public_request) "
+                        "VALUES (?,?,?,?,'running',?) ON CONFLICT(contact_id,telegram_id) DO UPDATE SET "
+                        "first_message_id=excluded.first_message_id,due=excluded.due,status='running',error=''",
+                        (contact_id,telegram_id,state['first_message_id'],time.time(),int(public)))
                 if telegram_id and not prepared:
                     if settings["online_during_reply"]:
                         held_presence = await self.telegram.begin_reply_presence(activate=settings["reply_online_immediate"])
@@ -797,6 +836,8 @@ class Runtime:
                         await asyncio.sleep(delay(settings, "read_delay"))
                     if (not self.store.settings()["enabled"] or not self.store.contact(contact_id)["enabled"]) and not owner:
                         stage('Ответы отключены')
+                        self.store.execute("DELETE FROM pending_replies WHERE contact_id=? AND telegram_id=? AND status='running'",
+                                           (contact_id, telegram_id))
                         return
                     try:
                         if held_presence:
@@ -833,6 +874,10 @@ class Runtime:
                     "SELECT * FROM messages WHERE contact_id=? AND role='user' AND id>=? AND id<=? ORDER BY id",
                     (contact_id, state['first_message_id'], latest[0]['id'])) if latest and not proactive else []
                 current_messages = [row for row in current_messages if (row['context_sender_id'],row['context_generation']) == scope[1:]]
+                if contact['kind'] == 'group' and latest:
+                    topic = self.store.group_topic(contact_id, telegram_id)
+                    current_messages = [row for row in current_messages
+                                        if self.store.group_topic(contact_id, row['telegram_id']) == topic]
                 format_ = (self.store.reply_mode(contact_id, contact_id)
                            if proactive and contact['kind'] == 'private' and settings['voice_messages_enabled']
                            else reply_format(self.store, contact_id, current_messages))
@@ -841,7 +886,7 @@ class Runtime:
                     kwargs['current_to'] = latest[0]['id']
                 if format_ == 'voice':
                     kwargs['voice_reply'] = True
-                if retrying:
+                if retrying or traced or public:
                     kwargs['require_text'] = True
                 actions = None
                 action_request_ids = None
@@ -849,7 +894,24 @@ class Runtime:
                 control_answer = ''
                 state["phase"] = "generation"
                 image_prompt = parse_generation_request('\n'.join(row['text'] for row in current_messages if not row['forwarded'])) if not proactive else None
-                if owner and image_prompt is None:
+                studio = None
+                if owner and contact_id == settings['owner_id'] and not proactive:
+                    studio = await self.life.command(request, before_dispatch)
+                    if studio is not None:
+                        control_answer = studio
+                music_answer = None
+                if studio is None and image_prompt is None and len(current_messages)==1:
+                    topic = self.store.group_topic(contact_id, telegram_id) if contact["kind"]=="group" else 0
+                    buttons = bool(owner and contact_id == settings['owner_id'] and contact['kind']=='private')
+                    music_answer = await self.music_search.command(current_messages[0],topic,buttons=buttons)
+                    if isinstance(music_answer, list):
+                        from .music_search import deliver_buttons
+                        music_answer = await deliver_buttons(self, current_messages[0], music_answer, before_dispatch)
+                        state["committed"] = True
+                    if music_answer is not None:
+                        format_ = 'text'
+                        studio = control_answer = music_answer
+                if owner and studio is None and image_prompt is None:
                     new_messages = self.store.rows("SELECT text,telegram_id FROM messages WHERE contact_id=? AND sender_id=? AND role='user' AND forwarded=0 AND id>=? AND id<=? ORDER BY id",
                                                    (contact_id, contact_id, request_start or request["id"], request["id"]))
                     kwargs["owner_context"] = {"request": [row["text"] for row in new_messages], "request_message_id": request["id"],
@@ -864,7 +926,19 @@ class Runtime:
                             action_request_ids = [row['telegram_id'] for row, parsed in zip(new_messages, separate)
                                                   for action in parsed]
                     if actions is None:
-                        actions = await self.model.plan_owner(texts, await self.control.command_view(request,texts))
+                        local = self.life.local.available() and not pending and contact_id == settings['owner_id']
+                        if not pending and (self.life.prefer_local(contact_id) or local and not self.model.status()["configured"]):
+                            actions = []
+                        else:
+                            try:
+                                async with asyncio.timeout(9 if local else None):
+                                    actions = await self.model.plan_owner(texts, await self.control.command_view(request,texts))
+                            except (ModelConnectionError, TimeoutError):
+                                if not local:
+                                    raise
+                                from .local_chat import respond
+                                control_answer = await respond(self.life, contact_id, kwargs["current_from"], request["id"], format_=="voice")
+                                actions = []
                     if actions and action_request_ids is None and len(new_messages)>1 and not getattr(actions,'resume',False):
                         action_request_ids=[]
                         for action in actions:
@@ -881,7 +955,7 @@ class Runtime:
                         self.control.ask(request,control_answer,texts,continuation)
                     else:
                         self.control.clear_pending(contact_id)
-                        control_answer=getattr(actions,'unsupported','')
+                        control_answer=control_answer or getattr(actions,'unsupported','')
                         if getattr(actions,'cancel',False):
                             control_answer='Незавершённое поручение отменено.' if pending else 'Хорошо, не выполняю.'
                 if state["superseded"]:
@@ -893,9 +967,9 @@ class Runtime:
                     if batch and batch["telegram_id"] == telegram_id:
                         self.pending_batches.pop(contact_id,None)
                 gift_handled, gift_answer = False, ''
-                if not actions and not owner and not proactive and contact['kind'] == 'private' and settings['gifts_enabled'] and contact['gift_allowed']:
+                if studio is None and not actions and not owner and not proactive and contact['kind'] == 'private' and settings['gifts_enabled'] and contact['gift_allowed']:
                     gift_handled, gift_answer = await self.requested_gift_reply(contact_id, telegram_id, state)
-                if control_answer:
+                if studio is not None or control_answer:
                     answer=control_answer
                 elif image_prompt is not None:
                     try:
@@ -910,6 +984,9 @@ class Runtime:
                 else:
                     stage('Ожидание модели')
                     answer = await self.model.run(contact_id, execute, proactive, **kwargs)
+                    if answer and owner and self.life.patch(contact_id,'повторы'):
+                        from .self_review import trim_echo
+                        answer = trim_echo(answer)
                 if answer:
                     pending = self.pending_batches.get(contact_id)
                     if self.store.settings()["revise_reply_on_new_message"] and pending and pending["telegram_id"] != telegram_id:
@@ -928,7 +1005,7 @@ class Runtime:
                         state['phase'] = 'typing'
                         await self.send_voice_reply(contact_id, telegram_id, answer, owner=owner, proactive=proactive, before_dispatch=before_dispatch)
                         state['parts_sent'] += 1
-                    for index, part in enumerate([] if format_ == 'voice' else chunks(answer, settings["split_replies"] and contact['kind'] != 'group', settings["split_max_parts"], settings["split_max_chars"])):
+                    for index, part in enumerate([] if format_ == 'voice' else chunks(answer, music_answer is None and settings["split_replies"] and contact['kind'] != 'group', settings["split_max_parts"], settings["split_max_chars"])):
                         if state["superseded"]:
                             raise asyncio.CancelledError()
                         state["phase"] = "typing"
@@ -941,7 +1018,7 @@ class Runtime:
                                             **({'reply_to':telegram_id,
                                                 'context_reply_to':telegram_id} if contact['kind'] == 'group' and not proactive else {}))
                         state["parts_sent"] += 1
-                if state['parts_sent'] and not proactive and not actions and not control_answer:
+                if state['parts_sent'] and not proactive and not actions and not control_answer and studio is None:
                     await self.maybe_react(contact_id, latest[0] if latest else None, state)
                 stage('Ответ отправлен' if state['parts_sent'] else 'Обработка завершена без текстового ответа')
                 if state.get('conversation_media'):
@@ -986,7 +1063,11 @@ class Runtime:
                     except Exception:
                         pass
             except asyncio.CancelledError:
-                stage('Обработка прервана')
+                if state['superseded']:
+                    self.store.execute("DELETE FROM pending_replies WHERE contact_id=? AND telegram_id=? AND status='running'",
+                                       (contact_id, telegram_id))
+                if not state['parts_sent']:
+                    stage('Обработка прервана')
                 raise
             finally:
                 direct_model_request.reset(trace_token)
@@ -1408,9 +1489,15 @@ class Runtime:
         self.group_admin.join_requests.tick()
         self.group_admin.deleted_accounts.tick()
         settings = self.store.settings()
-        if not settings["enabled"] or not self.telegram.ready() or not self.model.status()['configured']:
+        if not settings["enabled"] or not self.telegram.ready():
             return
         now = time.time()
+        if not self.model.status()['configured']:
+            if self.life.local.available():
+                self.life.tick(now)
+                await self.notebook.tick(now)
+            return
+        self.life.tick(now)
         for task in self.store.rows("SELECT * FROM tasks WHERE status='pending' AND due<=? ORDER BY due LIMIT 10", (now,)):
             if not self.store.context_record_active(task):
                 self.store.execute("UPDATE tasks SET status='archived' WHERE id=?",(task['id'],))

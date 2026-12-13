@@ -692,12 +692,12 @@ class TelegramApiChecks:
         source_access = event.is_group and topic_posts_enabled(tg.store, event.chat_id, api_topic(None, source) or 1)
         explicit_search = parse_api_search(command) if event.is_group else None
         search = explicit_search or (parse_api_search(command, topic_default=True) if source_access else None)
+        replying = getattr(event, 'is_reply', False) and not topic_root_reply(source)
         check = CHECK.match(command) or (AND_CHECK.search(command) and (
-            search is not None or event.is_reply and SEARCH.match(command) and API.search(command)
+            search is not None or replying and SEARCH.match(command) and API.search(command)
         ))
         check_limit = MAX_ALL_ENDPOINTS if CHECK_ALL.search(command) else MAX_ENDPOINTS
         short_details = bool(SHORT_DETAILS.fullmatch(command))
-        replying = event.is_reply and not topic_root_reply(source)
         key_request = bool(event.is_group and SEARCH.match(command) and ASK_KEY.search(command)
                            and (API.search(command) or replying or source_access))
         follow_up = replying and (SEARCH.match(command) and (API.search(command) or ASK_KEY.search(command))

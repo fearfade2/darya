@@ -3,7 +3,8 @@ let currentPage = 'character', state, contacts = [], selectedContact = null, pre
 let toastTimer, refreshRunning = false;
 let websiteJobId = null;
 const titles = {character:'Характер и голос',behavior:'Поведение и фото',websites:'Сайты и объявления',contacts:'Диалоги',memory:'Память',tasks:'Её планы',connections:'Подключения',events:'Журнал действий',access:'Доступ',gifts:'Подарки',hermes:'Hermes и задачи',media:'Медиатека'};
-const behaviorChecks=['natural_enabled','split_replies','reactions_enabled','presence_enabled','vision_enabled','group_enabled'];
+const behaviorChecks=['natural_enabled','split_replies','reactions_enabled','presence_enabled','vision_enabled',
+  'group_enabled','group_public_requests_enabled','group_auto_reply_enabled'];
 const behaviorNumbers=['typing_cps','read_delay_min','read_delay_max','reply_delay_min','reply_delay_max','burst_window','presence_interval_min','presence_interval_max','presence_duration_min','presence_duration_max'];
 titles.telegram='Telegram и инициатива';
 titles.publications='Источники и посты';

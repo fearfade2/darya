@@ -19,15 +19,53 @@ ACKNOWLEDGEMENTS = {'спасибо','спс','благодарю','ок','ок�
                     'ясно','понял','поняла','понятно','ладно','хорошо','лол','ахах','ха'}
 
 
+def admin_thanks(text):
+    thanks = r'\b(?:спасибо|спс|благодар(?:ю|им|ность|ен|на|ны))\b'
+    team = r'\b(?:админ(?:у|ам|ов|ы|а)?|администраци[яию]|модератор(?:у|ам|ы|ов)?|модерам|команде форума)\b'
+    return bool(re.search(rf'{thanks}.{{0,64}}?{team}|{team}.{{0,64}}?{thanks}', text, re.I | re.S)
+                and not re.search(r'\b(?:не\s+(?:скажу\s+)?спасибо|не\s+благодар\w*|спасибо\s+за\s+ничто)\b', text, re.I))
+
+
+def public_request(text):
+    """Recognize open questions without sending every group post to a model."""
+    text = re.sub(r'https?://\S+|«[^»]*»|"[^"]*"|\x60[^\x60]*\x60', ' ', text.casefold())
+    text = ' '.join(text.split()).strip()
+    if (not text or text.startswith(('/', '>', '@')) or re.search(r'(?<!\w)@\w+', text)
+            or re.search(r'\b(?:не отвечайте|не вмешивайся|не нужна помощь|помощь не нужна)\b', text)):
+        return False
+    if admin_thanks(text):
+        return True
+    if re.search(r'\b(?:ты|тебе|тебя|твой|твоя|тобой|твоё|твое|твои|можешь|знаешь|поможешь)\b', text):
+        return False
+    if re.search(r'\b(?:подскажите|помогите|объясните|посоветуйте|выручайте|нужна (?:ваша )?помощь|'
+                 r'нужен совет|прошу помощи|вопрос (?:ко )?всем|вопрос (?:к чату|в чат|к группе)|'
+                 r'(?:кто|у кого)(?:[- ](?:нибудь|то))? (?:знает|подскажет|поможет|может помочь|'
+                 r'сталкивался|есть|было|получилось|в курсе))\b', text):
+        return True
+    if re.match(r'^(?:а )?(?:(?:как|где|куда|чем) (?:можно |\w+ть\b)|что делать\b|есть (?:ли |у кого))', text):
+        return True
+    return bool('?' in text and re.search(
+        r'\b(?:как|где|когда|почему|зачем|кто|куда|откуда|чем|сколько|что|како[йеяю]|какие|'
+        r'ли|ребята|народ|парни|коллеги|друзья|у всех|у кого-то|все еще|всё ещё|только у меня|'
+        r'работает|доступен|доступна|можно|есть)\b', text))
+
+
+def request_for_silence(text, aliases, username=''):
+    words = re.findall(r'@?\w+',text.casefold())
+    names = set(aliases) | ({'@'+username.casefold().lstrip('@')} if username else set())
+    meaning = ' '.join(word for word in words if word not in names and word not in {'пожалуйста', 'пж'})
+    return bool('?' not in text and re.fullmatch(
+        r'не (?:отвечай|пиши)|не надо отвечать|ничего не пиши|молчи|замолчи', meaning))
+
+
 def quiet_reply(text, aliases, username=''):
     if '?' in text:
         return False
+    if request_for_silence(text, aliases, username):
+        return True
     words = re.findall(r'@?\w+',text.casefold())
     names = set(aliases) | ({'@'+username.casefold().lstrip('@')} if username else set())
     meaning = [word for word in words if word not in names]
-    if re.fullmatch(r'(?:не (?:отвечай|пиши)|не надо отвечать|ничего не пиши|молчи|замолчи)'
-                    r'(?: пожалуйста| пж)?',' '.join(meaning)):
-        return True
     return not meaning or all(word in ACKNOWLEDGEMENTS for word in meaning)
 
 
@@ -157,6 +195,23 @@ class GroupConversation:
         self.locks = WeakValueDictionary()
         self.decisions = asyncio.Semaphore(2)
 
+    def public_or_continuation(self, event, sender_id, text, settings, *, forwarded):
+        if forwarded or reply_message_id(event.message) or not text.strip():
+            return False
+        chat_id = event.chat_id
+        topic = topic_id(event.message)
+        key = (chat_id, sender_id, topic, self.store.dialog_scope(chat_id, sender_id)[2])
+        pending = self.runtime.group_pending.get(key)
+        collecting = key in self.runtime.group_incoming and pending and pending['telegram_id'] < event.id
+        public = settings['group_public_requests_enabled'] and public_request(text)
+        if not (public or collecting):
+            return False
+        if addressed_elsewhere([text], self.store.group_participants(chat_id),
+                               self.telegram.account_id, self.telegram.account_username):
+            return False
+        return bool(public or collecting and (pending['direct'] or
+                    pending.get('public') and settings['group_public_requests_enabled']))
+
     def remember(self, chat_id, message, sender=None, *, transcript=None):
         if isinstance(message, types.MessageEmpty):
             return
@@ -273,15 +328,20 @@ class GroupConversation:
                            "(SELECT generation FROM dialog_contexts WHERE contact_id=? AND sender_id=context_sender_id),0)",
                            (text, chat_id, quote.id, *unresolved, chat_id))
 
-    async def should_join(self, chat_id, author_id, telegram_id, *, first_message_id=None, direct=False):
+    async def should_join(self, chat_id, author_id, telegram_id, *, first_message_id=None, direct=False, public=False):
         settings = self.store.settings()
-        if not settings['group_auto_reply_enabled']:
-            return bool(direct)
         source = self.store.rows('SELECT * FROM messages WHERE contact_id=? AND telegram_id=?',(chat_id,telegram_id))
         remembered = self.store.rows('SELECT created FROM group_messages WHERE chat_id=? AND telegram_id=? AND generation=?',
                                     (chat_id,telegram_id,self.store.dialog_scope(chat_id,0)[2]))
         if remembered and abs(time.time()-remembered[0]['created']) > 300:
             return False
+        if source and not source[0]['forwarded'] and request_for_silence(
+                source[0]['text'], alias_names(settings['group_aliases']), self.telegram.account_username):
+            return False
+        if public and not direct:
+            return settings['group_public_requests_enabled']
+        if not settings['group_auto_reply_enabled']:
+            return bool(direct)
         scope = self.store.dialog_scope(chat_id,0)
         topic = self.store.group_topic(chat_id,telegram_id)
         history = self.store.group_history(chat_id,topic_id=topic,before=telegram_id)

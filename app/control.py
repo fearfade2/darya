@@ -111,6 +111,7 @@ SETTING_LABELS = {
     "group_names_enabled": "Ответ по имени в группе", "group_mentions_enabled": "Ответ на упоминание в группе",
     "group_replies_enabled": "Ответ на реплику в группе", "burst_window": "Сбор сообщений подряд, с",
     "group_auto_reply_enabled": "Участие в беседе группы по смыслу, без имени или упоминания",
+    "group_public_requests_enabled": "Ответы на вопросы всей группе, просьбы о помощи и благодарности администрации",
 }
 for prefix, label in {"read_delay": "Пауза перед прочтением, с", "reply_delay": "Пауза перед ответом, с",
                       "presence_interval": "Интервал онлайна, мин", "presence_duration": "Продолжительность онлайна, с",

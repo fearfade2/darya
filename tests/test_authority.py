@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
@@ -316,7 +317,7 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'самостоятельные сообщения'):
             await self.rt.control.action(10, 2, 'telegram_action', {
                 'action': 'schedule', 'recipient': '20', 'text': 'Привет',
-                'when': '2026-12-01T12:00:00+00:00'
+                'when': (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
             }, trusted=True)
 
 

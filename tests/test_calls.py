@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 from telethon import errors, functions, types
-from pytgcalls.types import Device, Direction, Frame, StreamFrames, ChatUpdate
 
 from app.calls import Calls, join_conference
 from app.control import OWNER_NAMES
@@ -223,6 +222,7 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
         self.sdk.play.assert_not_awaited()
 
     async def test_remote_incoming_call_does_not_autoanswer(self):
+        from pytgcalls.types import ChatUpdate
         await self.rt.calls.on_update(self.sdk,ChatUpdate(10,ChatUpdate.Status.INCOMING_CALL))
         self.assertIn(10,self.rt.calls.pending)
         self.sdk.play.assert_not_awaited()
@@ -267,6 +267,7 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(calls.chat_context())
 
     async def test_talk_uses_pcm_pacing_and_can_be_muted_mid_sentence(self):
+        from pytgcalls.types import Device
         await self.rt.calls.activate(-123,'test','group','talk')
         self.rt.calls.enqueue(1,bytes(32000))
         for _ in range(30):
@@ -296,6 +297,7 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(b - a >= .012 for a, b in zip(timestamps, timestamps[1:])))
 
     async def test_outgoing_video_and_wrong_call_frames_ignored(self):
+        from pytgcalls.types import Device, Direction, Frame, StreamFrames
         await self.rt.calls.activate(-123,'test','group','listen')
         frame = Frame(10,bytes(640),Frame.Info())
         for event in [StreamFrames(-123,Direction.OUTGOING,Device.MICROPHONE,[frame]),
@@ -469,6 +471,7 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
         self.sdk.unmute.assert_not_awaited()
 
     async def test_human_speech_during_generation_discards_initiative(self):
+        from pytgcalls.types import Device, Direction, Frame, StreamFrames
         await self.rt.calls.activate(-123, 'test', 'group', 'talk')
         async def incoming(*args, **kwargs):
             frame = Frame(10, (np.ones(640)*5000).astype('<i2').tobytes(), Frame.Info())
@@ -585,6 +588,7 @@ class CallsTests(unittest.IsolatedAsyncioTestCase):
         self.rt.model.call_reply.assert_awaited_once()
 
     async def test_talk_over_mode_speaks_despite_incoming_audio_and_queue(self):
+        from pytgcalls.types import Device, Direction, Frame, StreamFrames
         self.store.update_settings({'call_wait_for_silence': False, 'call_interrupt_on_speech': False,
                                     'call_initiative_seconds': 5, 'call_initiative_max_unanswered': 0})
         await self.rt.calls.activate(-123, 'test', 'group', 'talk')

@@ -4,6 +4,7 @@ import asyncio
 from contextlib import nullcontext
 import os
 import random
+import re
 import time
 from pathlib import Path
 
@@ -489,6 +490,7 @@ class Telegram:
         handed_over = False
         voice_key = None
         direct = False
+        public = False
         if not (event.is_private or event.is_group):
             return
         try:
@@ -544,18 +546,38 @@ class Telegram:
             contact_id = sender.id
             if event.is_group:
                 from .group_conversation import topic_root_reply, reply_message_id, topic_id
-                reply = await event.get_reply_message() if event.is_reply and not topic_root_reply(event.message) else None
-                direct = ((settings["group_names_enabled"] and addressed(event.raw_text or "", settings["group_aliases"])) or
-                        (settings["group_mentions_enabled"] and event.mentioned) or
-                        (settings["group_replies_enabled"] and reply and reply.sender_id == self.account_id))
-                if not direct and (event.mentioned or addressed(event.raw_text or "", settings["group_aliases"]) or
-                                   (reply and reply.sender_id == self.account_id)):
+                created = getattr(event.message, 'date', None)
+                if created and abs(time.time() - created.timestamp()) > 300:
+                    # Remember old updates, but never let one seed a new batch.
+                    return
+                reply = None
+                if event.is_reply and not topic_root_reply(event.message):
+                    try:
+                        async with asyncio.timeout(5):
+                            reply = await event.get_reply_message()
+                    except (TimeoutError, OSError, errors.RPCError) as error:
+                        self.store.event('Цитата группы: ' + type(error).__name__, 'error')
+                replied = bool(reply and reply.sender_id == self.account_id)
+                if not reply and reply_message_id(event.message):
+                    chain = self.store.group_chain(event.chat_id, reply_message_id(event.message), 1)
+                    replied = bool(chain and chain[0]['outgoing'] and chain[0]['topic_id'] == topic_id(event.message))
+                named = addressed(event.raw_text or "", settings["group_aliases"])
+                mentioned = bool(event.mentioned or self.account_username and re.search(
+                    r'(?<!\w)@' + re.escape(self.account_username.lstrip('@')) + r'(?!\w)', event.raw_text or '', re.I))
+                direct = ((settings["group_names_enabled"] and named) or
+                          (settings["group_mentions_enabled"] and mentioned) or
+                          (settings["group_replies_enabled"] and replied))
+                specifically_addressed = mentioned or named or replied
+                if not direct and specifically_addressed:
                     if not settings['group_auto_reply_enabled'] and not voice:
                         self.store.direct_request(event.chat_id, event.id, 'Этот способ обращения отключён')
+                if not specifically_addressed and self.group_conversation:
+                    public = self.group_conversation.public_or_continuation(
+                        event, sender.id, event.raw_text or '', settings, forwarded=forwarded)
                 if voice and self.group_conversation:
                     direct = direct or self.group_conversation.voice_follows_address(event, sender.id)
-                may_address_by_voice = voice and settings['group_names_enabled']
-                if not direct and not may_address_by_voice and (not settings['group_auto_reply_enabled'] or not self.group_conversation):
+                may_address_by_voice = voice and (settings['group_names_enabled'] or settings['group_public_requests_enabled'])
+                if not direct and not public and not may_address_by_voice and (not settings['group_auto_reply_enabled'] or not self.group_conversation):
                     return
                 chat = await event.get_chat()
                 contact_id = event.chat_id
@@ -597,29 +619,34 @@ class Telegram:
                         if self.group_conversation:
                             self.group_conversation.remember(contact_id, event.message, sender, transcript=text)
                         direct = direct or (not forwarded and settings['group_names_enabled'] and addressed(text, settings['group_aliases']))
+                        if not direct and not specifically_addressed and self.group_conversation:
+                            public = self.group_conversation.public_or_continuation(
+                                event, sender.id, text, settings, forwarded=forwarded)
                 except Exception as error:
                     reason = str(error) if isinstance(error, CallUnavailable) else 'Расшифровка временно недоступна'
                     self.store.event('Входящее голосовое: ' + type(error).__name__, 'error')
                     text += '\n[Голосовое сообщение: ' + reason + ']'
                 if not self.store.scope_active(scope):
                     return
-                if event.is_group and not direct and (not settings['group_auto_reply_enabled'] or not self.group_conversation):
+                if event.is_group and not direct and not public and (not settings['group_auto_reply_enabled'] or not self.group_conversation):
                     return
             mime = getattr(document,'mime_type','') or 'image/jpeg'
             is_sticker = bool(getattr(event.message,'sticker',None) or any(isinstance(attr,(types.DocumentAttributeSticker,types.DocumentAttributeCustomEmoji)) for attr in attributes))
             is_gif = bool(getattr(event.message,'gif',None) or mime=='image/gif' or any(isinstance(attr,types.DocumentAttributeAnimated) for attr in attributes))
-            image_kind = 'sticker' if is_sticker else 'gif' if is_gif else 'photo'
-            is_image = bool(event.message.photo or is_sticker or is_gif or (document and mime.startswith("image/")))
-            if event.is_group and is_image and not direct and not await self.group_conversation.should_reply(event,sender):
+            video = bool(event.is_private and sender.id==settings['owner_id'] and document
+                         and mime in ('video/mp4','video/webm') and not is_gif and not is_sticker)
+            image_kind = 'sticker' if is_sticker else 'gif' if is_gif else 'video' if video else 'photo'
+            is_image = bool(video or event.message.photo or is_sticker or is_gif or (document and mime.startswith("image/")))
+            if event.is_group and is_image and not direct and not public and not await self.group_conversation.should_reply(event,sender):
                 return
-            if is_image and (settings["vision_enabled"] or owner):
+            if is_image and (settings["vision_enabled"] or owner and not video):
                 try:
                     if event.message.file and (event.message.file.size or 0) > MAX_BYTES:
-                        raise ValueError("Фото больше 12 МБ: пришлите уменьшенную версию")
+                        raise ValueError("Вложение больше 12 МБ: пришлите уменьшенную версию")
                     async with asyncio.timeout(25):
                         raw = await self.client.download_media(event.message, file=bytes)
                     image_path = await asyncio.to_thread(save_visual, self.store.directory, raw,image_kind,mime)
-                    default_text = {'photo':'Посмотри на фото и ответь по ситуации','gif':'Посмотри GIF и ответь по ситуации','sticker':'Посмотри стикер и ответь по ситуации'}
+                    default_text = {'video':'Посмотри ролик и обсуди со мной видимые события','photo':'Посмотри на фото и ответь по ситуации','gif':'Посмотри GIF и ответь по ситуации','sticker':'Посмотри стикер и ответь по ситуации'}
                     text = text or default_text[image_kind]
                 except Exception as error:
                     text += "\n[Фото не удалось загрузить: " + (str(error) if isinstance(error, ValueError) else "ошибка загрузки") + ". Не выдумывай его содержимое.]"
@@ -627,6 +654,7 @@ class Telegram:
                 text += "\n[Просмотр фото выключен в панели. Содержимое изображения неизвестно.]"
             accepted = self.receive(contact_id, text or "[Вложение: содержимое не распознано]", event.id,
                          **({'group_direct':bool(direct)} if event.is_group else {}),
+                         **({'group_public':True} if public else {}),
                          **({'kind': 'voice'} if voice else {'kind': 'audio'} if audio else {}),
                          sender_id=sender.id, sender_name=sender_name, image_path=image_path,image_kind=image_kind,
                          reply_to_telegram_id=(reply_message_id(event.message) if event.is_group else getattr(event.message,'reply_to_msg_id',None)), forwarded=forwarded)

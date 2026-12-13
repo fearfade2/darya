@@ -36,10 +36,14 @@ class TelegramAutonomy:
             and self.runtime.model.key() and (incoming or allowed_time(time.time(),s)<=time.time())
             and self.runtime.flood_until<=time.time())
 
-    def daily_used(self, *, exclude_dispatch=False):
+    def daily_used(self, *, exclude_dispatch=False, exclude_personal=False):
         s=self.store.settings()
         today=datetime.now(ZoneInfo(s['timezone'])).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
-        return self.store.rows('''SELECT COUNT(*) n FROM telegram_actions a JOIN telegram_action_runs r ON r.id=a.run_id
+        personal=0
+        if not exclude_personal and getattr(self.runtime,'life',None):
+            pref=self.runtime.life.calls.get(s['owner_id'])
+            personal=int(bool(pref and pref['last_attempt']>=today and pref['last_attempt']>0))
+        return personal+self.store.rows('''SELECT COUNT(*) n FROM telegram_actions a JOIN telegram_action_runs r ON r.id=a.run_id
             WHERE r.source IN ('autonomous','private_initiative','incoming_call') AND a.dispatched>=? AND a.dispatched>0 AND a.id!=?''',
             (today,self.dispatch.get() if exclude_dispatch else 0))[0]['n']
 
@@ -108,6 +112,8 @@ class TelegramAutonomy:
             if not contact['calls_allowed'] or not s['calls_enabled'] or focus<=0:
                 raise AutonomyStopped('Самостоятельные звонки этому человеку выключены')
             if op.action=='call':
+                if focus==s['owner_id'] and getattr(self.runtime,'life',None) and self.runtime.life.calls.get(focus):
+                    raise AutonomyStopped('Личные звонки владельцу ведёт отдельный планировщик')
                 cutoff=time.time()-s['telegram_call_cooldown_hours']*3600
                 recent=self.store.rows('''SELECT 1 FROM telegram_actions a JOIN telegram_action_runs r ON r.id=a.run_id
                     WHERE r.focus_id=? AND a.action='call' AND a.dispatched>? AND a.id!=? LIMIT 1''',(focus,cutoff,self.dispatch.get()))

@@ -5,9 +5,6 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from telethon import TelegramClient, errors, functions, types
 from telethon.sessions import MemorySession
-from pytgcalls.methods.internal.connect_call import ConnectCall
-from pytgcalls.mtproto import MtProtoClient
-from pytgcalls.types import Cache
 
 from app.calls import Calls, join_conference
 from app.voice import CallUnavailable
@@ -17,6 +14,11 @@ class ConferenceJoinTests(unittest.IsolatedAsyncioTestCase):
     """Exercise the installed SDK's real connection, MTProto adapter and cache."""
 
     async def asyncSetUp(self):
+        # PyTgCalls binds its wrappers to the event loop available at import.
+        from pytgcalls.methods.internal.connect_call import ConnectCall
+        from pytgcalls.mtproto import MtProtoClient
+        from pytgcalls.types import Cache
+
         self.client = TelegramClient(MemorySession(), 1, 'test')
         self.call = types.GroupCall(9000, 123, 1, 0, 1, conference=True)
         self.metadata = AsyncMock(return_value=NS(call=self.call))
